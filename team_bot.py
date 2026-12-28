@@ -18,6 +18,7 @@ P = {
     "CB": 0.012,        # efficiency points lost per battery unit
     "CW": 0.0003,       # efficiency points gained per unit of useful work
     "MARGIN": 4.0,      # battery left on arrival at a hub
+    "EJECT": 0.4,       # share of search rounds that push orders out for a better one
     "ITERS": 14,        # local-search rounds per tick
     "MAXLEN": 10,       # longest plan, in stops
     "RECON": 0.35,      # value of a hidden order relative to an average visible one
@@ -400,12 +401,108 @@ class SkyFleetController:
                 break
             n += 1
         f = 1.0 - R / d
-        haz = self._near(x, y, x + dx * f, y + dy * f, t0, n)
-        if haz:
-            stay = b >= self.H and not self.od[b].get("rec")
-            r = self._path(x, y, bx, by, R, t0, c, stay, haz)
-            return (r[0], r[1], r[2], r[3])
-        return (n, n * self.bd[c] + 0.035 * (d - R), 0.12 * n, 0)
+        L = d - R
+        base = self.bd[c]
+        fb = n * base + 0.035 * L
+        fw = 0.12 * n
+        if not W.nfz and not W.st[t0]:
+            return (n, fb, fw, 0)
+        return self._around(x, y, x + dx * f, y + dy * f, L, n, fb, fw, t0, c, b)
+
+    def _around(self, x, y, ex, ey, L, n, fb, fw, t0, c, b):
+        """Closed-form cost of hazards on a straight flight: go round (tangent path) or cross."""
+        W = self.world
+        ux = (ex - x) / L if L > 1e-9 else 0.0
+        uy = (ey - y) / L if L > 1e-9 else 0.0
+        extra = 0.0
+        hits = 0
+        for z in W.nfz:
+            if z[3] > t0 + n + 1 or z[4] < t0:
+                continue
+            hx = z[0] - x
+            hy = z[1] - y
+            rr = z[2] + 3.0
+            u = hx * ux + hy * uy
+            p2 = hx * hx + hy * hy - u * u
+            if p2 >= rr * rr:
+                continue
+            half = math.sqrt(rr * rr - p2)
+            a = u - half
+            e = u + half
+            if e < 0.0 or a > L:
+                continue
+            if t0 + max(0.0, a) / L * n - 1 > z[4] or t0 + min(L, e) / L * n + 1 < z[3]:
+                continue
+            if e > L and math.hypot(ex - z[0], ey - z[1]) <= z[2]:
+                if z[3] <= t0 + n + 1 and t0 + n <= z[4]:
+                    hits += 1
+                continue
+            extra += self._tangent(hx, hy, ex - z[0], ey - z[1], rr + 2.0) - L
+        lam = self.lam[c]
+        cb = P["CB"] + lam * 0.6 / 9.0
+        s = L / n if n else 1.0
+        xt = 0.0
+        tr = t0 + n
+        for j, q in enumerate(W.st[t0]):
+            m = W.st[t0 + n // 2][j]
+            hx = m[0] - x
+            hy = m[1] - y
+            u = hx * ux + hy * uy
+            u = 0.0 if u < 0.0 else L if u > L else u
+            if (hx - u * ux) ** 2 + (hy - u * uy) ** 2 > (m[2] + 6.0 * n + 5.0) ** 2:
+                continue
+            m = W.st[min(tr, t0 + int(u / L * n + 0.5))][j]
+            hx = m[0] - x
+            hy = m[1] - y
+            rr = m[2] + 2.0
+            u = hx * ux + hy * uy
+            p2 = hx * hx + hy * hy - u * u
+            if p2 >= rr * rr:
+                continue
+            half = math.sqrt(rr * rr - p2)
+            a = max(0.0, u - half)
+            e = min(L, u + half)
+            if e <= a:
+                continue
+            tin = (e - a) / s
+            dt = tin * 0.818
+            per = self.bd[c] + 0.12
+            df = (tin + dt) * per * 2.4 - tin * per + 1.4 * 0.035 * (e - a) + 2.0
+            din = hx * hx + hy * hy <= rr * rr
+            eout = math.hypot(ex - m[0], ey - m[1]) > rr
+            if not din and eout:
+                g = max(0.0, self._tangent(hx, hy, ex - m[0], ey - m[1], rr + 3.0) - L)
+                if g / s * (lam + cb * self.bd[c]) + 0.035 * g * cb < dt * lam + df * cb:
+                    extra += g
+                    continue
+            xt += dt
+            fb += df
+            fw += 0.12 * (tin * 1.4 + dt * 2.4)
+        if extra > 0.0:
+            xt += extra / s
+            fb += 0.035 * extra
+        if xt > 0.0:
+            k = int(xt + 0.6)
+            n += k
+            if extra > 0.0:
+                fb += extra / s * self.bd[c]
+                fw += 0.12 * extra / s
+        return (n, fb, fw, hits)
+
+    @staticmethod
+    def _tangent(hx, hy, gx, gy, r):
+        """Length of the shortest path round a circle of radius r. (hx, hy): start to centre, (gx, gy): centre to end."""
+        da = math.hypot(hx, hy)
+        db = math.hypot(gx, gy)
+        if da < 1e-6 or db < 1e-6:
+            return 2.0 * r
+        co = -(hx * gx + hy * gy) / (da * db)
+        th = math.acos(max(-1.0, min(1.0, co)))
+        if da > r:
+            th -= math.acos(r / da)
+        if db > r:
+            th -= math.acos(r / db)
+        return (math.sqrt(da * da - r * r) if da > r else 0.0) + (math.sqrt(db * db - r * r) if db > r else 0.0) + r * max(0.0, th)
 
     def _leg(self, c, a, b, t):
         if a == b:
@@ -771,6 +868,21 @@ class SkyFleetController:
             if not used:
                 return
             free = [k for k in pool if self.od[k] is not None]
+            if free and rng.random() < P["EJECT"]:
+                k = free[int(rng.random() ** 2 * len(free))]
+                o = self.od[k]
+                cand = [d for d in act if d.cap >= o["w"] and d.plan and (o["own"] is None or o["own"] == d.id)]
+                if not cand:
+                    continue
+                d = cand[int(rng.random() * len(cand))]
+                mine = sorted({abs(x) for x in d.plan if x < CH and (x < 0 or x > 0)})
+                if not mine:
+                    continue
+                if len(mine) > 1 and rng.random() < 0.6:
+                    j = int(rng.random() * len(mine))
+                    mine = [mine[j]] if rng.random() < 0.6 else mine[:j] + mine[j + 1:]
+                self._attempt(act, mine, [k], pool, d)
+                continue
             seed = used[int(rng.random() * len(used))]
             q = 1 + int(rng.random() * 4)
             sx, sy = self.nx[seed], self.ny[seed]
@@ -783,38 +895,50 @@ class SkyFleetController:
                 out = sorted({abs(x) for x in d.plan if x < CH})
                 if not out:
                     continue
-            so = set(out)
-            snap = [(d, d.plan, d.score, d.info) for d in act]
-            before = sum(d.score for d in act)
-            ok = True
-            for d in act:
-                if any(x < CH and abs(x) in so for x in d.plan):
-                    p = self._strip(d.plan, so)
-                    self._mark(d, -1)
-                    r = self._eval(d, p, True)
-                    self._mark(d, 1)
-                    if r is None:
-                        ok = False
-                        break
-                    self._set(d, p, r)
-            if ok:
-                extra = []
-                if free:
-                    for _k in range(min(2, len(free))):
-                        e = free[int(rng.random() * len(free))]
-                        if e not in so and e not in extra:
-                            extra.append(e)
-                self._insert_all(out + extra, 0.25 if rng.random() < 0.5 else 0.0)
-            if not ok or sum(d.score for d in act) < before + 1e-7:
-                for d, p, s, inf in snap:
-                    if d.plan is not p:
-                        self._mark(d, -1)
-                        d.plan, d.score, d.info = p, s, inf
-                        d.ver += 1
-                        self._mark(d, 1)
+            extra = []
+            if free:
+                for _k in range(min(2, len(free))):
+                    e = free[int(rng.random() * len(free))]
+                    if e not in out and e not in extra:
+                        extra.append(e)
+            self._attempt(act, out, extra, pool, None)
+
+    def _attempt(self, act, out, extra, pool, force):
+        """Remove orders `out`, reinsert them with `extra`, keep the result only if the fleet total rises."""
+        so = set(out)
+        snap = [(d, d.plan, d.score, d.info) for d in act]
+        before = sum(d.score for d in act)
+        ok = True
+        for d in act:
+            if any(x < CH and abs(x) in so for x in d.plan):
+                p = self._strip(d.plan, so)
+                self._mark(d, -1)
+                r = self._eval(d, p, True)
+                self._mark(d, 1)
+                if r is None:
+                    ok = False
+                    break
+                self._set(d, p, r)
+        if ok:
+            if force is not None:
+                e = self._best_insert(force, extra[0])
+                if e is None:
+                    ok = False
+                else:
+                    self._set(force, e[1], e[2])
+                    self._insert_all(out)
             else:
-                now = {abs(x) for d in act for x in d.plan if x < CH}
-                pool[:] = [k for k in sorted(set(pool) | so) if k not in now]
+                self._insert_all(out + extra, 0.25 if self.rng.random() < 0.5 else 0.0)
+        if not ok or sum(d.score for d in act) < before + 1e-7:
+            for d, p, sc, inf in snap:
+                if d.plan is not p:
+                    self._mark(d, -1)
+                    d.plan, d.score, d.info = p, sc, inf
+                    d.ver += 1
+                    self._mark(d, 1)
+        else:
+            now = {abs(x) for d in act for x in d.plan if x < CH}
+            pool[:] = sorted((k for k in set(pool) | so if k not in now), key=lambda k: (-self.od[k]["val"], k))
 
     # ------------------------------------------------------------------- tick
     def decide(self, state):
@@ -1063,6 +1187,10 @@ class SkyFleetController:
             key = (f + 1.0 > d.bat, r[3], r[0] * self.lam[d.c] + self._hubcost(h, min(END, self.t + r[0])) * self.lam[d.c], h)
             if best is None or key < best[0]:
                 best = (key, r[4])
+        if best[0][0]:
+            nx, ny, dr, hit = self._step(d, best[1][0], best[1][1])
+            if d.bat - 0.6 * (END - self.t) > 0.05 or dr >= d.bat - 0.7:
+                return {"type": "IDLE", "drone_id": d.id, "debug_label": "hover_end"}
         return {"type": "MOVE", "drone_id": d.id, "x": best[1][0], "y": best[1][1], "debug_label": label}
 
     def _dock(self, d, h, label):
