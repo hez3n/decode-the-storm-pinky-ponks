@@ -15,6 +15,8 @@ P = {
     "LAM": 0.08,        # points one drone-tick is worth (opportunity cost)
     "LAM_S": 0.8, "LAM_R": 1.1, "LAM_H": 1.6,
     "ETA": 0.0, "IDLE": 0.1, "LMIN": 0.02, "LMAX": 0.25,   # price of drone time adapts to how idle a class is
+    "T1": 190, "T2": 230, "WE": 0.2,   # the price fades from 1 to WE between ticks T1 and T2 (few orders spawn late)
+    "NXT": 1,           # 1: stop on the side of a drop/dock circle that faces the next stop
     "BATV": 0.8,        # share of LAM/9 that one unit of battery left at the end is worth
     "CB": 0.012,        # efficiency points lost per battery unit
     "CW": 0.0003,       # efficiency points gained per unit of useful work
@@ -170,6 +172,10 @@ class SkyFleetController:
         self.mb = [float(DRONE_SPECS[c]["max_battery"]) for c in CLS]
         self.rad = [[24.9] * self.H for _ in CLS]
         self.lam = [P["LAM"] * P["LAM_S"], P["LAM"] * P["LAM_R"], P["LAM"] * P["LAM_H"]]
+        self.cum = [0.0]
+        for i in range(END + 90):
+            f = max(0.0, min(1.0, (i - P["T1"]) / float(max(1, P["T2"] - P["T1"]))))
+            self.cum.append(self.cum[-1] + 1.0 + (P["WE"] - 1.0) * f)
         self.onode = {}
         self.od = [None] * self.H
         self.recon = {}
@@ -199,7 +205,7 @@ class SkyFleetController:
         self.ins = {}
 
     # --------------------------------------------------------------- movement
-    def _sim(self, x, y, pts, R, t0, c, stay, lim=INF, lam=0.0, cb=0.0):
+    def _sim(self, x, y, pts, R, t0, c, stay, lim=INF, lam=0.0, cb=0.0, nxt=None):
         """Fly through pts exactly as the engine would. Returns ticks, fuel, fuel per kg, no-fly hits, first aim.
         Gives up once the cost lam*ticks + cb*fuel + 7*hits passes lim."""
         W = self.world
@@ -247,6 +253,19 @@ class SkyFleetController:
             f = (m - r + 0.15) / (m * n) if m > r - 0.15 and m > 1e-9 else 0.0
             ax = ex * f
             ay = ey * f
+            if nxt is not None and k == last:
+                qx = nxt[0] - gx
+                qy = nxt[1] - gy
+                q = sqrt(qx * qx + qy * qy)
+                if q > 1.0:
+                    top = min(q, r - 0.3)
+                    for j in (1.0, 0.75, 0.5, 0.25, 0.0, -0.3):
+                        ux = ex + qx / q * top * j
+                        uy = ey + qy / q * top * j
+                        if ux * ux + uy * uy <= (n * s - 0.05) ** 2:
+                            ax = ux / n
+                            ay = uy / n
+                            break
             sl = s
             near = None
             for q in st[t]:
@@ -580,6 +599,7 @@ class SkyFleetController:
             fu = fuel + r[1] + r[2] * w
             return (t + r[0], bat - fu, w, val, hub, i, fu, bat - fu - P["MARGIN"])
         best = None
+        cum = self.cum
         for hub in range(self.H):
             if pos is not None:
                 r = pos.get(hub)
@@ -591,7 +611,7 @@ class SkyFleetController:
             f = fuel + r[1] + r[2] * w
             ta = t + r[0]
             sl = bat - f - P["MARGIN"]
-            cost = lam * min(r[0], max(0, END - t)) + f * (P["CB"] + lam * P["BATV"] / 9.0) + self._hubcost(hub, ta) * lam + r[3] * 7.0
+            cost = lam * (cum[ta if ta < END else END] - cum[t if t < END else END]) + f * (P["CB"] + lam * P["BATV"] / 9.0) + self._hubcost(hub, ta) * lam + r[3] * 7.0
             if sl < 0.0:
                 cost += 1000.0 - sl
             if best is None or cost < best[0]:
@@ -637,6 +657,15 @@ class SkyFleetController:
         t0 = t
         end_hub = node
         first_seg = True
+        # cargo that is on board but not in the plan is dropped at the first hub (one UNLOAD tick)
+        sw = 0.0
+        for k in dr.cargo:
+            if od[k] is not None and -k not in items:
+                sw += od[k]["w"]
+        if node >= 0 and sw > 0.0 and n:
+            t += 1
+            w = max(0.0, w - sw)
+            sw = 0.0
         if node < 0:
             r = self._segment(dr, items, 0, -1, t, bat, w, dr.node, 0)
             if r is None or r[7] < 0.0:
@@ -649,6 +678,9 @@ class SkyFleetController:
             first_seg = False
             if i >= n:
                 return self._close(dr, val, fuel, t, t0, bat, chg, kfirst, end_hub)
+            if sw > 0.0:
+                t += 1
+                w = max(0.0, w - sw)
         while i < n:
             it = items[i]
             load = 0
@@ -731,7 +763,7 @@ class SkyFleetController:
         te = min(t, END)
         # battery at the end is only worth something while there is time left to use it
         bv = lam * P["BATV"] / 9.0 * min(1.0, max(0.0, (END - te) / 25.0))
-        sc = val - lam * (te - t0) - fuel * P["CB"] + bv * (bat - dr.bat) - lam * self._hubcost(hub, min(t, END))
+        sc = val - lam * (self.cum[te] - self.cum[t0]) - fuel * P["CB"] + bv * (bat - dr.bat) - lam * self._hubcost(hub, min(t, END))
         return (sc, (chg, kfirst, hub, t, bat))
 
     def _charge(self, h, t, short, bat, maxb, chg):
@@ -1162,6 +1194,16 @@ class SkyFleetController:
         hit = any(segment_intersects_circle(d.x, d.y, nx, ny, z[0], z[1], z[2] + 0.02) for z in act)
         return nx, ny, dr + (6.0 if hit else 0.0), hit
 
+    def _next_stop(self, d, b):
+        """Where the drone goes after node b, or None."""
+        for x in d.plan:
+            q = -x if x < 0 else x - CH if x >= CH else (self.od[x]["hub"] if self.od[x] else b)
+            if q != b:
+                return (self.nx[q], self.ny[q])
+        if b >= self.H and d.info is not None and d.info[2] is not None and d.info[2] >= 0:
+            return (self.nx[d.info[2]], self.ny[d.info[2]])
+        return None
+
     def _aim(self, d, b):
         """First MOVE target on the best path to node b, or None when it needs a no-fly hit."""
         c = d.c
@@ -1174,8 +1216,11 @@ class SkyFleetController:
         if haz:
             r = self._path(d.x, d.y, bx, by, R, self.t, c, stay, haz, 16)
         else:
-            r = self._sim(d.x, d.y, [(bx, by)], R, self.t, c, stay)
+            r = self._sim(d.x, d.y, [(bx, by)], R, self.t, c, stay, nxt=self._next_stop(d, b) if P["NXT"] and not self.od_rec(b) else None)
         return r
+
+    def od_rec(self, b):
+        return b >= self.H and bool(self.od[b].get("rec"))
 
     def _safe_after(self, d, x, y, bat, w, t):
         """Can the drone still reach a hub from (x, y), or hover to the end?"""
@@ -1225,6 +1270,12 @@ class SkyFleetController:
             if not d.alive:
                 continue
             plan = d.plan
+            if d.hub >= 0:
+                stray = [k for k in d.cargo if od[k] is not None and -k not in plan]
+                if stray:
+                    out.append({"type": "UNLOAD", "drone_id": d.id, "hub_id": self.hubs[d.hub]["id"],
+                                "order_ids": [od[k]["id"] for k in stray], "debug_label": "unload_%d" % len(stray)})
+                    continue
             if not plan:
                 if d.hub >= 0:
                     out.append(self._dock(d, d.hub, "top_up"))
@@ -1327,6 +1378,9 @@ class SkyFleetController:
                         raise ValueError("bad load %r" % (a,))
                     a["order_ids"] = ids
                     ok = bool(ids)
+            elif ty == "UNLOAD":
+                h = hubs[a["hub_id"]]
+                ok = math.hypot(d["x"] - h["x"], d["y"] - h["y"]) <= 24.998 and bool(a["order_ids"]) and all(o in d["cargo"] and o in orders for o in a["order_ids"])
             elif ty == "DELIVER":
                 o = orders.get(a["order_id"])
                 ok = bool(o) and a["order_id"] in d["cargo"] and math.hypot(d["x"] - o["x"], d["y"] - o["y"]) <= 19.9995
