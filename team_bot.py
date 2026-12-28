@@ -12,9 +12,10 @@ import random
 from skyfleet.helpers import DRONE_SPECS, segment_intersects_circle
 
 P = {
-    "LAM": 0.16,        # points one drone-tick is worth (opportunity cost)
-    "LAM_S": 1.0, "LAM_R": 1.0, "LAM_H": 1.0,
-    "BATV": 0.6,        # share of LAM/9 that one unit of battery left at the end is worth
+    "LAM": 0.08,        # points one drone-tick is worth (opportunity cost)
+    "LAM_S": 0.8, "LAM_R": 1.1, "LAM_H": 1.6,
+    "ETA": 0.0, "IDLE": 0.1, "LMIN": 0.02, "LMAX": 0.25,   # price of drone time adapts to how idle a class is
+    "BATV": 0.8,        # share of LAM/9 that one unit of battery left at the end is worth
     "CB": 0.012,        # efficiency points lost per battery unit
     "CW": 0.0003,       # efficiency points gained per unit of useful work
     "MARGIN": 4.0,      # battery left on arrival at a hub
@@ -25,8 +26,9 @@ P = {
     "OUT": 0.5,         # cost of ending at a blacked-out hub, share of LAM per tick
     "PADQ": 1.0,        # cost of ending at a crowded hub
     "TOPN": 10,         # unplanned orders retried per tick
+    "SEED": 20261228,
     "FLEET": None,
-    "MIX": [0.34, 0.33, 0.33],
+    "MIX": [0.42, 0.33, 0.25],
 }
 CLS = ("SCOUT", "RUNNER", "HEAVY")
 PW = {"STANDARD": 1.0, "URGENT": 2.0, "CRITICAL": 4.0}
@@ -155,7 +157,7 @@ class SkyFleetController:
 
     # ------------------------------------------------------------------- init
     def __init__(self, config):
-        self.rng = random.Random(20261228)
+        self.rng = random.Random(P["SEED"])
         self.hubs = config["hubs"]
         self.H = len(self.hubs)
         self.hidx = {h["id"]: i for i, h in enumerate(self.hubs)}
@@ -655,6 +657,8 @@ class SkyFleetController:
                 i += 1
             while i < n and 0 < items[i] < CH and od[items[i]]["hub"] == node:
                 add += od[items[i]]["w"]
+                if od[items[i]]["rel"] > t:
+                    t = od[items[i]]["rel"]
                 i += 1
                 load = 1
             if load == 0 and it < CH and it > 0:
@@ -1005,7 +1009,7 @@ class SkyFleetController:
                 self.od.append({"id": oid, "w": float(o["weight"]), "pw": pw, "val": val, "dl": o["deadline_tick"],
                                 "e": o["expire_tick"], "span": float(max(1, o["deadline_tick"] - o["spawn_tick"])),
                                 "dec": float(o["decay_rate"]) if o["perishable"] else 0.0, "work": work * P["CW"],
-                                "hub": h, "fl": None, "on": False, "own": None})
+                                "hub": h, "fl": None, "on": False, "own": None, "rel": o["spawn_tick"]})
             q = self.od[k]
             q["hub"] = self.hidx[o["hub_id"]]
             q["fl"] = o["first_loaded_tick"]
@@ -1062,6 +1066,12 @@ class SkyFleetController:
     def _decide(self, state):
         self._sync(state)
         od = self.od
+        if P["ETA"] > 0.0 and self.t > 5:
+            for c in range(3):
+                g = [d for d in self.dl if d.alive and d.c == c]
+                if g:
+                    u = sum(1 for d in g if d.hub >= 0 and not d.plan) / len(g)
+                    self.lam[c] = max(P["LMIN"], min(P["LMAX"], self.lam[c] * math.exp(P["ETA"] * (P["IDLE"] - u))))
         for h in range(self.H):
             self.occ[h] = [0] * (END + 90)
         planned = set()
