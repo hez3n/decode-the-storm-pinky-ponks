@@ -12,7 +12,7 @@ import random
 from skyfleet.helpers import DRONE_SPECS, segment_intersects_circle
 
 P = {
-    "LAM": 0.08,        # points one drone-tick is worth (opportunity cost)
+    "LAM": 0.06,        # points one drone-tick is worth (opportunity cost)
     "LAM_S": 0.8, "LAM_R": 1.1, "LAM_H": 1.6,
     "ETA": 0.0, "IDLE": 0.1, "LMIN": 0.02, "LMAX": 0.25,   # price of drone time adapts to how idle a class is
     "T1": 190, "T2": 230, "WE": 0.2,   # the price fades from 1 to WE between ticks T1 and T2 (few orders spawn late)
