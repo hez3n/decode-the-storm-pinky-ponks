@@ -1,0 +1,19 @@
+holdout_big_recon_1                  229.4   605.9  +376.5
+holdout_big_recon_2                  211.5   734.8  +523.4
+holdout_everything_1                 243.2   565.5  +322.3
+holdout_everything_2                 192.5   574.9  +382.4
+holdout_heavy_cargo_1                205.9   560.4  +354.5
+holdout_heavy_cargo_2                262.3   616.6  +354.3
+holdout_mixed_1                      155.4   666.8  +511.5
+holdout_mixed_2                      173.8   712.2  +538.4
+holdout_pad_shortage_1               170.7   711.8  +541.1
+holdout_pad_shortage_2               215.3   611.9  +396.6
+holdout_relay_spokes_1                67.7   509.0  +441.3
+holdout_relay_spokes_2                59.1   476.6  +417.5
+holdout_rolling_blackouts_1          252.2   668.0  +415.8
+holdout_rolling_blackouts_2          305.7   641.4  +335.7
+holdout_tight_budget_1                91.3   633.0  +541.6
+holdout_tight_budget_2               134.5   589.6  +455.1
+wins 16/16  mean diff +431.75  median +417.54
+bot.py: score 147.69  mean 185.66  worst 59.11 | crashes 113 nfz 88 invalid 0 errors 0 | max cpu 0.0s max tick 1ms
+team_bot.py: score 575.18  mean 617.41  worst 476.65 | crashes 1 nfz 0 invalid 0 errors 0 | max cpu 10.8s max tick 129ms
