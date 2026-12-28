@@ -26,6 +26,7 @@ P = {
     "MWIND": 0.4,       # extra battery per tick flown beyond the wind forecast
     "MEMO": 3,          # ticks for which a failed search move is not repeated
     "NEAR": 4,          # drones tried per order inside the local search
+    "DISC": 0.0,        # discount per tick on value planned for later, because plans change
     "HYS": 0.0,         # points a re-plan must gain before it replaces the current plan
     "HUBV": 0.0,        # pull towards hubs with more demand than drones (ticks)
     "ITERS": 60,        # local-search rounds per tick
@@ -36,7 +37,7 @@ P = {
     "TOPN": 10,         # unplanned orders retried per tick
     "SEED": 20261228,
     "FLEET": None,
-    "MIX": [0.42, 0.33, 0.25],
+    "MIX": [0.35, 0.5, 0.15],
 }
 CLS = ("SCOUT", "RUNNER", "HEAVY")
 PW = {"STANDARD": 1.0, "URGENT": 2.0, "CRITICAL": 4.0}
@@ -573,6 +574,8 @@ class SkyFleetController:
         fuel = 0.0
         mg = P["MARGIN"] if pos is None else P["MSOFT"]
         cache = self.cache[c]
+        disc = P["DISC"]
+        now = self.t
         while i < n and items[i] < 0:
             if t >= END:
                 return None
@@ -601,7 +604,7 @@ class SkyFleetController:
                 if t > o["e"] or t >= END:
                     return None
                 f0 = o["fl"]
-                val += self._pts(o, t, first if f0 is None else f0)
+                val += self._pts(o, t, first if f0 is None else f0) * (1.0 - disc * (t - now))
                 fuel += 0.3
                 w -= o["w"]
                 t += 1
