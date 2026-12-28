@@ -1313,9 +1313,17 @@ class SkyFleetController:
     def od_rec(self, b):
         return b >= self.H and bool(self.od[b].get("rec"))
 
+    def _hover(self, x, y, t):
+        """Battery needed to hover at (x, y) from tick t to the end, storms included."""
+        need = 0.0
+        for u in range(t, END):
+            near = any(math.hypot(x - q[0], y - q[1]) <= q[2] + 0.02 for q in self.world.st[u])
+            need += 1.44 if near else 0.6
+        return need
+
     def _safe_after(self, d, x, y, bat, w, t):
         """Can the drone still reach a hub from (x, y), or hover to the end?"""
-        if bat - 0.6 * max(0, END - t) > 1.5:
+        if bat - self._hover(x, y, t) > 1.0:
             return True
         for h in range(self.H):
             r = self._fly(x, y, h, t, d.c)
@@ -1335,7 +1343,7 @@ class SkyFleetController:
                 best = (key, r[4])
         if best[0][0]:
             nx, ny, dr, hit = self._step(d, best[1][0], best[1][1])
-            if d.bat - 0.6 * (END - self.t) > 0.05 or dr >= d.bat - 0.7:
+            if d.bat - self._hover(d.x, d.y, self.t) > 0.05 or dr >= d.bat - 0.7:
                 return {"type": "IDLE", "drone_id": d.id, "debug_label": "hover_end"}
         return {"type": "MOVE", "drone_id": d.id, "x": best[1][0], "y": best[1][1], "debug_label": label}
 
