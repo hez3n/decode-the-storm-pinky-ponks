@@ -22,6 +22,7 @@ P = {
     "CW": 0.0003,       # efficiency points gained per unit of useful work
     "MARGIN": 4.0,      # battery left on arrival at a hub
     "EJECT": 0.4,       # share of search rounds that push orders out for a better one
+    "MSOFT": 1.0,       # the same margin once the trip is under way
     "ITERS": 14,        # local-search rounds per tick
     "MAXLEN": 10,       # longest plan, in stops
     "RECON": 0.35,      # value of a hidden order relative to an average visible one
@@ -376,13 +377,17 @@ class SkyFleetController:
             return best
         cand = []
         for hx, hy, hr, _ in haz:
-            for ring in (1.06, 1.4):
-                for k in range(12):
-                    a = k * math.pi / 6.0 + (0.26 if ring > 1.2 else 0.0)
-                    wx = hx + hr * ring * math.cos(a)
-                    wy = hy + hr * ring * math.sin(a)
-                    if 2.0 < wx < 998.0 and 2.0 < wy < 998.0:
-                        cand.append((math.hypot(wx - x, wy - y) + math.hypot(bx - wx, by - wy), wx, wy))
+            dirs = [(bx - x, by - y), (hx - x, hy - y)]
+            for dx, dy in dirs:
+                m = math.hypot(dx, dy)
+                if m < 1e-6:
+                    continue
+                for g in (1.04, 1.12, 1.25, 1.45, 1.8):
+                    for sg in (1.0, -1.0):
+                        wx = hx - dy / m * hr * g * sg
+                        wy = hy + dx / m * hr * g * sg
+                        if 2.0 < wx < 998.0 and 2.0 < wy < 998.0:
+                            cand.append((math.hypot(wx - x, wy - y) + math.hypot(bx - wx, by - wy), wx, wy))
         cand.sort()
         done = 0
         for ln, wx, wy in cand:
@@ -557,6 +562,7 @@ class SkyFleetController:
         val = 0.0
         n = len(items)
         fuel = 0.0
+        mg = P["MARGIN"] if pos is None else P["MSOFT"]
         while i < n and items[i] < 0:
             if t >= END:
                 return None
@@ -597,7 +603,7 @@ class SkyFleetController:
             if r[3]:
                 return None
             fu = fuel + r[1] + r[2] * w
-            return (t + r[0], bat - fu, w, val, hub, i, fu, bat - fu - P["MARGIN"])
+            return (t + r[0], bat - fu, w, val, hub, i, fu, bat - fu - mg)
         best = None
         cum = self.cum
         for hub in range(self.H):
@@ -610,7 +616,7 @@ class SkyFleetController:
                 r = self._leg(c, node, hub, t)
             f = fuel + r[1] + r[2] * w
             ta = t + r[0]
-            sl = bat - f - P["MARGIN"]
+            sl = bat - f - mg
             cost = lam * (cum[ta if ta < END else END] - cum[t if t < END else END]) + f * (P["CB"] + lam * P["BATV"] / 9.0) + self._hubcost(hub, ta) * lam + r[3] * 7.0
             if sl < 0.0:
                 cost += 1000.0 - sl
@@ -685,7 +691,7 @@ class SkyFleetController:
             it = items[i]
             load = 0
             add = 0.0
-            if it >= CH:
+            if it >= CH and it - CH == node:
                 i += 1
             while i < n and 0 < items[i] < CH and od[items[i]]["hub"] == node:
                 add += od[items[i]]["w"]
@@ -693,9 +699,9 @@ class SkyFleetController:
                     t = od[items[i]]["rel"]
                 i += 1
                 load = 1
-            if load == 0 and it < CH and it > 0:
-                r = self._leg(c, node, od[it]["hub"], t)
-                node2 = od[it]["hub"]
+            if load == 0 and it > 0 and not (it >= CH and it - CH == node):
+                node2 = it - CH if it >= CH else od[it]["hub"]
+                r = self._leg(c, node, node2, t)
                 seg = None
                 need = r[1] + r[2] * w
                 if r[3]:
@@ -1136,6 +1142,13 @@ class SkyFleetController:
                 continue
             plan = d.plan
             r = self._eval(d, plan, True)
+            if r is None and plan:
+                for h in range(self.H):
+                    q = self._eval(d, [CH + h] + plan, True)
+                    if q is not None and (r is None or q[0] > r[0]):
+                        r = q
+                        d.plan = [CH + h] + plan
+                plan = d.plan
             while r is None and plan:
                 # drop the least valuable order until the plan works again
                 ks = sorted({abs(x) for x in plan if x < CH}, key=lambda k: (od[k]["val"] * (3.0 if od[k]["on"] else 1.0), k))
