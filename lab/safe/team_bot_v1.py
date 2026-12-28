@@ -1,0 +1,1200 @@
+"""Decode the Storm controller: online vehicle routing with an exact step model.
+
+Every drone keeps a plan (pick-ups, drops, charge stops). Plans are scored in final score points by a
+simulator that copies the engine's movement, wind, storm, no-fly, battery and pad rules. New orders are
+inserted where they add the most points; a bounded ruin-and-recreate search improves the plans each tick.
+"""
+from __future__ import annotations
+
+import math
+import random
+
+from skyfleet.helpers import DRONE_SPECS, segment_intersects_circle
+
+P = {
+    "LAM": 0.16,        # points one drone-tick is worth (opportunity cost)
+    "LAM_S": 1.0, "LAM_R": 1.0, "LAM_H": 1.0,
+    "BATV": 0.6,        # share of LAM/9 that one unit of battery left at the end is worth
+    "CB": 0.012,        # efficiency points lost per battery unit
+    "CW": 0.0003,       # efficiency points gained per unit of useful work
+    "MARGIN": 4.0,      # battery left on arrival at a hub
+    "ITERS": 14,        # local-search rounds per tick
+    "MAXLEN": 10,       # longest plan, in stops
+    "RECON": 0.35,      # value of a hidden order relative to an average visible one
+    "OUT": 0.5,         # cost of ending at a blacked-out hub, share of LAM per tick
+    "PADQ": 1.0,        # cost of ending at a crowded hub
+    "TOPN": 10,         # unplanned orders retried per tick
+    "FLEET": None,
+    "MIX": [0.34, 0.33, 0.33],
+}
+CLS = ("SCOUT", "RUNNER", "HEAVY")
+PW = {"STANDARD": 1.0, "URGENT": 2.0, "CRITICAL": 4.0}
+END = 240
+INF = float("inf")
+CH = 100000             # item code of a charge stop is CH + hub index
+
+
+class World:
+    """Forecast of wind, storms, no-fly zones and power for every future tick."""
+
+    def __init__(self, state, surge_start):
+        t = state["tick"]
+        self.t = t
+        sched = [(t, state["wind"]["vx"], state["wind"]["vy"])]
+        sched += sorted((w["tick"], w["vx"], w["vy"]) for w in state["wind_forecast"])
+        n = END + 90
+        self.wx = [0.0] * n
+        self.wy = [0.0] * n
+        k = 0
+        for i in range(t, n):
+            while k + 1 < len(sched) and sched[k + 1][0] <= i:
+                k += 1
+            self.wx[i] = 0.35 * sched[k][1]
+            self.wy[i] = 0.35 * sched[k][2]
+        self.cx = [0.0] * (n + 1)
+        self.cy = [0.0] * (n + 1)
+        self.wm = 0.0
+        for i in range(n):
+            self.cx[i + 1] = self.cx[i] + self.wx[i]
+            self.cy[i + 1] = self.cy[i] + self.wy[i]
+            self.wm = max(self.wm, math.hypot(self.wx[i], self.wy[i]))
+        self.st = [()] * n
+        cur = []
+        for s in state["storms"]:
+            cur.append([s["x"], s["y"], s["vx"], s["vy"], s["radius"], s["base_radius"], s["target_radius"],
+                        s["surge_status"], surge_start.get(s["id"], (t, False))])
+        self.st[t] = tuple((c[0], c[1], c[4]) for c in cur)
+        for i in range(t + 1, n):
+            row = []
+            for c in cur:
+                nx = c[0] + c[2] + self.wx[i] * (0.15 / 0.35)
+                ny = c[1] + c[3] + self.wy[i] * (0.15 / 0.35)
+                if nx < 0.0:
+                    nx = -nx
+                    c[2] = abs(c[2])
+                elif nx > 1000.0:
+                    nx = 2000.0 - nx
+                    c[2] = -abs(c[2])
+                if ny < 0.0:
+                    ny = -ny
+                    c[3] = abs(c[3])
+                elif ny > 1000.0:
+                    ny = 2000.0 - ny
+                    c[3] = -abs(c[3])
+                c[0] = max(0.0, min(1000.0, nx))
+                c[1] = max(0.0, min(1000.0, ny))
+                r = c[5]
+                if c[7] != "CALM":
+                    s0, falling = c[8][:2]
+                    if falling:
+                        r = max(c[5], c[4] - (c[6] - c[5]) / 5.0 * (i - t))
+                    elif i <= s0 + 55:
+                        r = c[5] + (c[6] - c[5]) * max(0.0, min(1.0, (i - s0) / 5.0))
+                row.append((c[0], c[1], r))
+            self.st[i] = tuple(row)
+        self.nfz = [(z["x"], z["y"], z["radius"], z["start_tick"], z["end_tick"])
+                    for z in sorted(state["no_fly_zones"], key=lambda z: z["id"])]
+
+
+class Drone:
+    __slots__ = ("id", "i", "c", "x", "y", "bat", "maxb", "cap", "w", "cargo", "hub", "node", "alive", "plan",
+                 "score", "info", "ver", "status")
+
+
+class SkyFleetController:
+    STRICT = False
+
+    # ------------------------------------------------------------------ draft
+    def select_fleet(self, config):
+        try:
+            d = self._draft(config)
+            cost = sum(int(config["drone_specs"][e["drone_class"]]["cost"]) for e in d)
+            if d and len(d) <= int(config["max_fleet_size"]) and cost <= int(config["fleet_budget"]):
+                return d
+        except Exception:
+            if self.STRICT:
+                raise
+        return None
+
+    def _draft(self, config):
+        budget = int(config["fleet_budget"])
+        mx = int(config["max_fleet_size"])
+        cost = [int(config["drone_specs"][c]["cost"]) for c in CLS]
+        if P["FLEET"]:
+            cnt = list(P["FLEET"])
+        else:
+            mix = P["MIX"]
+            best = None
+            for h in range(0, 8):
+                for r in range(0, 12):
+                    left = budget - h * cost[2] - r * cost[1]
+                    if left < 0:
+                        break
+                    s = min(left // cost[0], mx - h - r)
+                    if s < 0:
+                        continue
+                    spent = s * cost[0] + r * cost[1] + h * cost[2]
+                    dev = sum(abs(n * c / budget - m) for n, c, m in zip((s, r, h), cost, mix))
+                    key = (dev + 3.0 * (budget - spent) / budget, h, r)
+                    if best is None or key < best[0]:
+                        best = (key, [s, r, h])
+            cnt = best[1]
+        while sum(a * b for a, b in zip(cnt, cost)) > budget or sum(cnt) > mx:
+            k = max(range(3), key=lambda j: (cnt[j], -j))
+            cnt[k] -= 1
+        hubs = config["hubs"]
+        load = {h["id"]: 0.0 for h in hubs}
+        out = []
+        for k in (2, 1, 0):
+            for _ in range(cnt[k]):
+                h = min(hubs, key=lambda q: ((load[q["id"]] + 1.0) / (1.0 + 0.35 * q["charge_pads"]), q["id"]))
+                load[h["id"]] += 1.0
+                out.append({"drone_class": CLS[k], "home_hub": h["id"]})
+        return out
+
+    # ------------------------------------------------------------------- init
+    def __init__(self, config):
+        self.rng = random.Random(20261228)
+        self.hubs = config["hubs"]
+        self.H = len(self.hubs)
+        self.hidx = {h["id"]: i for i, h in enumerate(self.hubs)}
+        self.pads = [int(h["charge_pads"]) for h in self.hubs]
+        self.nx = [float(h["x"]) for h in self.hubs]
+        self.ny = [float(h["y"]) for h in self.hubs]
+        self.sp = [float(DRONE_SPECS[c]["max_speed"]) for c in CLS]
+        self.bd = [float(DRONE_SPECS[c]["base_drain"]) for c in CLS]
+        self.sr = [float(DRONE_SPECS[c]["sensor_radius"]) - 1.0 for c in CLS]
+        self.mb = [float(DRONE_SPECS[c]["max_battery"]) for c in CLS]
+        self.rad = [[24.9] * self.H for _ in CLS]
+        self.lam = [P["LAM"] * P["LAM_S"], P["LAM"] * P["LAM_R"], P["LAM"] * P["LAM_H"]]
+        self.onode = {}
+        self.od = [None] * self.H
+        self.recon = {}
+        self.drones = {}
+        self.world = None
+        self.sig = None
+        self.cache = [{}, {}, {}]
+        self.surge = {}
+        self.black = {}
+        for b in config["initial_hub_blackouts"]:
+            self.black[b["id"]] = (self.hidx[b["hub_id"]], b["start_tick"], b["end_tick"])
+        self.nhid = sum(z["hidden_order_count"] for z in config["initial_recon_zones"])
+        for z in config["initial_recon_zones"]:
+            k = len(self.nx)
+            self.recon[z["id"]] = k
+            self.nx.append(float(z["x"]))
+            self.ny.append(float(z["y"]))
+            for c in range(3):
+                self.rad[c].append(self.sr[c])
+            self.od.append({"id": z["id"], "rec": True, "a": z["active_tick"], "e": z["expire_tick"],
+                            "n": z["hidden_order_count"], "w": 0.0, "hub": -1, "own": None, "on": True, "val": 0.0})
+        self.seen_val = 0.0
+        self.seen_n = 0
+        self.t = 0
+        self.K = 1.0 / 44000.0
+        self.occ = [[0] * (END + 90) for _ in range(self.H)]
+        self.ins = {}
+
+    # --------------------------------------------------------------- movement
+    def _sim(self, x, y, pts, R, t0, c, stay, lim=INF, lam=0.0, cb=0.0):
+        """Fly through pts exactly as the engine would. Returns ticks, fuel, fuel per kg, no-fly hits, first aim.
+        Gives up once the cost lam*ticks + cb*fuel + 7*hits passes lim."""
+        W = self.world
+        wx, wy, cx, cy, st, nfz = W.wx, W.wy, W.cx, W.cy, W.st, W.nfz
+        s = self.sp[c]
+        smax = s + W.wm
+        reach = smax + 1.0
+        base = self.bd[c]
+        t = t0
+        fb = fw = 0.0
+        hits = 0
+        aim = None
+        k = 0
+        last = len(pts) - 1
+        sqrt = math.sqrt
+        gx, gy = pts[0]
+        r = R if last == 0 else 5.0
+        while True:
+            dx = gx - x
+            dy = gy - y
+            d = sqrt(dx * dx + dy * dy)
+            if d <= r:
+                if k == last:
+                    break
+                k += 1
+                gx, gy = pts[k]
+                r = R if k == last else 5.0
+                continue
+            if (t - t0 + (d - r) / smax) * lam + fb * cb + hits * 7.0 > lim or t - t0 > 70 or t > END + 40:
+                return (99, INF, 0.0, 99, aim)
+            n = int((d - r) / smax)
+            if n < 1:
+                n = 1
+            x0 = dx + cx[t]
+            y0 = dy + cy[t]
+            while True:
+                ex = x0 - cx[t + n]
+                ey = y0 - cy[t + n]
+                m = ex * ex + ey * ey
+                q = n * s + r
+                if m <= q * q or n > 60:
+                    break
+                n += 1
+            m = sqrt(m)
+            f = (m - r + 0.15) / (m * n) if m > r - 0.15 and m > 1e-9 else 0.0
+            ax = ex * f
+            ay = ey * f
+            sl = s
+            near = None
+            for q in st[t]:
+                hx = q[0] - x
+                hy = q[1] - y
+                dd = hx * hx + hy * hy
+                rr = q[2] + reach
+                if dd <= rr * rr:
+                    if near is None:
+                        near = []
+                    near.append((hx, hy, q[2] + 0.02))
+                    if dd <= q[2] * q[2]:
+                        sl = s * 0.55
+            nz = None
+            for z in nfz:
+                if z[3] <= t <= z[4]:
+                    hx = z[0] - x
+                    hy = z[1] - y
+                    dd = hx * hx + hy * hy
+                    rr = z[2] + reach
+                    if dd <= rr * rr:
+                        if nz is None:
+                            nz = [1.0]
+                        nz.append((hx, hy, z[2] + 0.02))
+                        if dd <= z[2] * z[2]:
+                            nz[0] = 0.5
+            if nz is not None:
+                sl *= nz[0]
+            al = sqrt(ax * ax + ay * ay)
+            if al > sl:
+                ax *= sl / al
+                ay *= sl / al
+            if aim is None:
+                aim = (max(0.0, min(1000.0, x + ax)), max(0.0, min(1000.0, y + ay)))
+            nx = x + ax + wx[t]
+            ny = y + ay + wy[t]
+            if nx < 0.0:
+                nx = 0.0
+            elif nx > 1000.0:
+                nx = 1000.0
+            if ny < 0.0:
+                ny = 0.0
+            elif ny > 1000.0:
+                ny = 1000.0
+            vx = nx - x
+            vy = ny - y
+            v2 = vx * vx + vy * vy
+            mult = 1.0
+            if near is not None:
+                for hx, hy, rr in near:
+                    u = (hx * vx + hy * vy) / v2 if v2 > 1e-12 else 0.0
+                    u = 0.0 if u < 0.0 else 1.0 if u > 1.0 else u
+                    hx -= u * vx
+                    hy -= u * vy
+                    if hx * hx + hy * hy <= rr * rr:
+                        mult = 2.4
+                        break
+            fb += mult * (base + 0.035 * sqrt(v2))
+            fw += mult * 0.12
+            if nz is not None:
+                for j in range(1, len(nz)):
+                    hx, hy, rr = nz[j]
+                    u = (hx * vx + hy * vy) / v2 if v2 > 1e-12 else 0.0
+                    u = 0.0 if u < 0.0 else 1.0 if u > 1.0 else u
+                    hx -= u * vx
+                    hy -= u * vy
+                    if hx * hx + hy * hy <= rr * rr:
+                        fb += 6.0
+                        hits += 1
+                        break
+            x = nx
+            y = ny
+            t += 1
+        if stay:
+            for z in nfz:
+                if z[3] <= t <= z[4] and math.hypot(x - z[0], y - z[1]) <= z[2] + 0.02:
+                    hits += 1
+                    break
+        return (t - t0, fb, fw, hits, aim)
+
+    def _near(self, x, y, ex, ey, t0, n):
+        """Hazards that may touch the straight flight."""
+        W = self.world
+        out = []
+        for z in W.nfz:
+            if z[3] <= t0 + n + 1 and z[4] >= t0 and segment_intersects_circle(x, y, ex, ey, z[0], z[1], z[2] + 6.0):
+                out.append((z[0], z[1], z[2] + 5.0, 1))
+        a = W.st[t0]
+        b = W.st[min(t0 + n, END + 80)]
+        for p, q in zip(a, b):
+            mx = 0.5 * (p[0] + q[0])
+            my = 0.5 * (p[1] + q[1])
+            rr = max(p[2], q[2])
+            sp = 0.5 * math.hypot(p[0] - q[0], p[1] - q[1])
+            if segment_intersects_circle(x, y, ex, ey, mx, my, rr + sp + 4.0):
+                out.append((mx, my, rr + 5.0, 0))
+        return out
+
+    def _path(self, x, y, bx, by, R, t0, c, stay, haz, tries=6):
+        """Best way round or through hazards: straight, or via one waypoint on a ring round a hazard."""
+        lam = self.lam[c]
+        cb = P["CB"] + lam * 0.6 / 9.0
+        s = self.sp[c] + self.world.wm
+        r0 = self._sim(x, y, [(bx, by)], R, t0, c, stay)
+        best = r0
+        bc = r0[0] * lam + r0[1] * cb + r0[3] * 7.0
+        if r0[3] == 0 and r0[2] <= 0.121 * r0[0]:
+            return best
+        cand = []
+        for hx, hy, hr, _ in haz:
+            for ring in (1.06, 1.4):
+                for k in range(12):
+                    a = k * math.pi / 6.0 + (0.26 if ring > 1.2 else 0.0)
+                    wx = hx + hr * ring * math.cos(a)
+                    wy = hy + hr * ring * math.sin(a)
+                    if 2.0 < wx < 998.0 and 2.0 < wy < 998.0:
+                        cand.append((math.hypot(wx - x, wy - y) + math.hypot(bx - wx, by - wy), wx, wy))
+        cand.sort()
+        done = 0
+        for ln, wx, wy in cand:
+            lb = (ln - R) / s
+            if lb * lam + lb * (self.bd[c] + 0.035 * self.sp[c]) * cb >= bc or done >= tries:
+                break
+            done += 1
+            r = self._sim(x, y, [(wx, wy), (bx, by)], R, t0, c, stay, bc, lam, cb)
+            cc = r[0] * lam + r[1] * cb + r[3] * 7.0
+            if cc < bc - 1e-9:
+                bc = cc
+                best = r
+        return best
+
+    def _fly(self, x, y, b, t0, c):
+        """(ticks, fuel, fuel per kg, hits) from a point to node b."""
+        W = self.world
+        bx = self.nx[b]
+        by = self.ny[b]
+        R = self.rad[c][b]
+        dx = bx - x
+        dy = by - y
+        d = math.hypot(dx, dy)
+        if d <= R:
+            return (0, 0.0, 0.0, 0)
+        s = self.sp[c]
+        cx = W.cx
+        cy = W.cy
+        n = max(1, int((d - R) / (s + W.wm)))
+        x0 = dx + cx[t0]
+        y0 = dy + cy[t0]
+        while n < 80:
+            ex = x0 - cx[t0 + n]
+            ey = y0 - cy[t0 + n]
+            q = n * s + R
+            if ex * ex + ey * ey <= q * q:
+                break
+            n += 1
+        f = 1.0 - R / d
+        haz = self._near(x, y, x + dx * f, y + dy * f, t0, n)
+        if haz:
+            stay = b >= self.H and not self.od[b].get("rec")
+            r = self._path(x, y, bx, by, R, t0, c, stay, haz)
+            return (r[0], r[1], r[2], r[3])
+        return (n, n * self.bd[c] + 0.035 * (d - R), 0.12 * n, 0)
+
+    def _leg(self, c, a, b, t):
+        if a == b:
+            return (0, 0.0, 0.0, 0)
+        key = (a * 1024 + b) * 512 + t
+        r = self.cache[c].get(key)
+        if r is None:
+            r = self._fly(self.nx[a], self.ny[a], b, t, c)
+            self.cache[c][key] = r
+        return r
+
+    # ------------------------------------------------------------------ value
+    def _pts(self, o, t, first):
+        """Points for delivering order o at tick t when it was first loaded at tick `first`."""
+        if t >= END or t > o["e"]:
+            return 0.0
+        v = o["val"] * self.K
+        if o["dec"] > 0.0 and t > first:
+            v *= max(0.35, 1.0 - o["dec"] * (t - first))
+        if t <= o["dl"]:
+            return v * (700.0 + (60.0 * (o["dl"] - t) / o["span"] if o["pw"] > 1.0 else 0.0)) + o["work"]
+        return v * 225.0 + o["work"]
+
+    # -------------------------------------------------------------- evaluator
+    def _segment(self, dr, items, i, node, t, bat, w, pos, first):
+        """Fly drops from items[i] until the next hub stop. Returns None if impossible, else
+        (t, bat, w, value, hub, next index, fuel, slack battery)."""
+        c = dr.c
+        od = self.od
+        lam = self.lam[c]
+        val = 0.0
+        n = len(items)
+        fuel = 0.0
+        while i < n and items[i] < 0:
+            if t >= END:
+                return None
+            k = -items[i]
+            o = od[k]
+            if pos is not None:
+                r = pos[k] if k in pos else None
+                if r is None:
+                    r = self._fly(dr.x, dr.y, k, t, c)
+                    pos[k] = r
+            else:
+                r = self._leg(c, node, k, t)
+            if r[3]:
+                return None
+            pos = None
+            t += r[0]
+            fuel += r[1] + r[2] * w
+            node = k
+            if o.get("rec"):
+                if t - 1 < o["a"] or t - 1 > o["e"]:
+                    return None
+                val += o["val"] * (0.4 + 0.6 * max(0.0, min(1.0, (215 - t) / 150.0)))
+            else:
+                if t > o["e"] or t >= END:
+                    return None
+                f0 = o["fl"]
+                val += self._pts(o, t, first if f0 is None else f0)
+                fuel += 0.3
+                w -= o["w"]
+                t += 1
+            i += 1
+        if i < n:
+            it = items[i]
+            hub = it - CH if it >= CH else od[it]["hub"]
+            r = (pos.get(hub) or self._fly(dr.x, dr.y, hub, t, c)) if pos is not None else self._leg(c, node, hub, t)
+            if pos is not None:
+                pos[hub] = r
+            if r[3]:
+                return None
+            fu = fuel + r[1] + r[2] * w
+            return (t + r[0], bat - fu, w, val, hub, i, fu, bat - fu - P["MARGIN"])
+        best = None
+        for hub in range(self.H):
+            if pos is not None:
+                r = pos.get(hub)
+                if r is None:
+                    r = self._fly(dr.x, dr.y, hub, t, c)
+                    pos[hub] = r
+            else:
+                r = self._leg(c, node, hub, t)
+            f = fuel + r[1] + r[2] * w
+            ta = t + r[0]
+            sl = bat - f - P["MARGIN"]
+            cost = lam * min(r[0], max(0, END - t)) + f * (P["CB"] + lam * P["BATV"] / 9.0) + self._hubcost(hub, ta) * lam + r[3] * 7.0
+            if sl < 0.0:
+                cost += 1000.0 - sl
+            if best is None or cost < best[0]:
+                best = (cost, hub, ta, f, sl)
+        cost, hub, ta, f, sl = best
+        if ta >= END - 1:
+            hov = bat - fuel - 0.6 * max(0, END - t) - 1.5
+            if hov > sl:
+                return (min(ta, END), bat - fuel, w, val, hub, i, fuel, hov)
+        return (ta, bat - f, w, val, hub, i, f, sl)
+
+    def _hubcost(self, h, t):
+        if t >= END:
+            return 0.0
+        e = self.outage(h, t)
+        c = P["OUT"] * min(15, e - t + 1) if e >= t else 0.0
+        q = self.occ[h][t] - self.pads[h]
+        if q >= 0:
+            c += P["PADQ"] * (q + 1)
+        return c
+
+    def outage(self, h, t):
+        for b in self.blist:
+            if b[0] == h and b[1] <= t <= b[2]:
+                return b[2]
+        return -1
+
+    def _eval(self, dr, items, full=False):
+        """Score a plan in points. Returns (score, info) or None when it is infeasible."""
+        c = dr.c
+        od = self.od
+        t = self.t
+        bat = dr.bat
+        w = dr.w
+        lam = self.lam[c]
+        n = len(items)
+        i = 0
+        val = 0.0
+        fuel = 0.0
+        chg = []
+        node = dr.hub
+        kfirst = 0
+        t0 = t
+        end_hub = node
+        first_seg = True
+        if node < 0:
+            r = self._segment(dr, items, 0, -1, t, bat, w, dr.node, 0)
+            if r is None or r[7] < 0.0:
+                if not (full and n == 0 and r is not None):
+                    return None
+            t, bat, w, v, node, i, f, sl = r
+            val += v
+            fuel += f
+            end_hub = node
+            first_seg = False
+            if i >= n:
+                return self._close(dr, val, fuel, t, t0, bat, chg, kfirst, end_hub)
+        while i < n:
+            it = items[i]
+            load = 0
+            add = 0.0
+            if it >= CH:
+                i += 1
+            while i < n and 0 < items[i] < CH and od[items[i]]["hub"] == node:
+                add += od[items[i]]["w"]
+                i += 1
+                load = 1
+            if load == 0 and it < CH and it > 0:
+                r = self._leg(c, node, od[it]["hub"], t)
+                node2 = od[it]["hub"]
+                seg = None
+                need = r[1] + r[2] * w
+                if r[3]:
+                    return None
+                if node2 == node:
+                    return None
+                short = need + P["MARGIN"] - bat
+                if short > 0.0:
+                    q = self._charge(node, t, short, bat, dr.maxb, chg)
+                    if q is None:
+                        return None
+                    if first_seg:
+                        kfirst = q[0] - t
+                    t, bat = q
+                    r = self._leg(c, node, node2, t)
+                    if r[3]:
+                        return None
+                t += r[0]
+                bat -= r[1] + r[2] * w
+                fuel += r[1] + r[2] * w
+                node = node2
+                end_hub = node
+                first_seg = False
+                if t >= END:
+                    return None
+                continue
+            w += add
+            if w > dr.cap + 1e-6:
+                return None
+            r = self._segment(dr, items, i, node, t + load, bat, w, None, t)
+            if r is None:
+                return None
+            if r[7] < 0.0:
+                tries = 0
+                nc = len(chg)
+                tt = t
+                bb = bat
+                sh = -r[7]
+                while True:
+                    q = self._charge(node, tt, sh, bb, dr.maxb, chg)
+                    if q is None:
+                        return None
+                    tt, bb = q
+                    r = self._segment(dr, items, i, node, tt + load, bb, w, None, tt)
+                    if r is None:
+                        return None
+                    if r[7] >= 0.0:
+                        break
+                    tries += 1
+                    sh = -r[7]
+                    if tries > 3:
+                        return None
+                if first_seg:
+                    kfirst = tt - t
+                t = tt
+            first_seg = False
+            t, bat, w, v, node, i, f, sl = r
+            val += v
+            fuel += f
+            end_hub = node
+        return self._close(dr, val, fuel, t, t0, bat, chg, kfirst, end_hub)
+
+    def _close(self, dr, val, fuel, t, t0, bat, chg, kfirst, hub):
+        lam = self.lam[dr.c]
+        te = min(t, END)
+        # battery at the end is only worth something while there is time left to use it
+        bv = lam * P["BATV"] / 9.0 * min(1.0, max(0.0, (END - te) / 25.0))
+        sc = val - lam * (te - t0) - fuel * P["CB"] + bv * (bat - dr.bat) - lam * self._hubcost(hub, min(t, END))
+        return (sc, (chg, kfirst, hub, t, bat))
+
+    def _charge(self, h, t, short, bat, maxb, chg):
+        """Charge until `short` more units are in the battery, respecting power and pads. Returns (tick, battery)."""
+        if bat + short > maxb + 1e-9:
+            return None
+        need = bat + short
+        occ = self.occ[h]
+        pads = self.pads[h]
+        lim = t + 45
+        while bat < need - 1e-9:
+            if t >= END or t > lim:
+                return None
+            e = self.outage(h, t)
+            if e >= 0:
+                t = e + 1
+                continue
+            if occ[t] < pads:
+                bat = min(maxb, bat + 9.0)
+                chg.append((h, t))
+            t += 1
+        return (t, bat)
+
+    # ------------------------------------------------------------ plan search
+    def _mark(self, dr, sign):
+        if dr.info is not None:
+            for h, t in dr.info[0]:
+                self.occ[h][t] += sign
+
+    def _set(self, dr, plan, res):
+        self._mark(dr, -1)
+        dr.plan = plan
+        dr.score, dr.info = res
+        dr.ver += 1
+        self._mark(dr, 1)
+
+    def _best_insert(self, dr, k):
+        """Cheapest place for order k in the plan of dr: (gain, plan, result) or None."""
+        o = self.od[k]
+        if o["own"] is not None and o["own"] != dr.id:
+            return None
+        plan = dr.plan
+        n = len(plan)
+        if n + 2 > P["MAXLEN"] or o["w"] > dr.cap:
+            return None
+        self._mark(dr, -1)
+        best = None
+        bs = dr.score + 1e-6
+        ev = self._eval
+        if o["on"]:
+            for j in range(n + 1):
+                p = plan[:j] + [-k] + plan[j:]
+                r = ev(dr, p)
+                if r is not None and r[0] > bs:
+                    bs = r[0]
+                    best = (p, r)
+        else:
+            hub = o["hub"]
+            od = self.od
+            for i in range(n + 1):
+                # a pick-up only makes sense next to one at the same hub, at the start, or once cargo is out
+                if i < n and i > 0 and plan[i] < 0 and 0 < plan[i - 1] < CH and od[plan[i - 1]]["hub"] != hub:
+                    continue
+                if i < n and 0 < plan[i] < CH and i > 0 and 0 < plan[i - 1] < CH and od[plan[i]]["hub"] == od[plan[i - 1]]["hub"]:
+                    continue
+                m = i
+                while m < n and plan[m] > 0:
+                    m += 1
+                for j in range(i, min(n, max(m, i) + 3) + 1):
+                    p = plan[:i] + [k] + plan[i:j] + [-k] + plan[j:]
+                    r = ev(dr, p)
+                    if r is not None and r[0] > bs:
+                        bs = r[0]
+                        best = (p, r)
+        if best is None and (o["on"] or n <= 3) and not o.get("rec"):
+            # long haul: try a charge stop on the way
+            for h in range(self.H):
+                for p in ([[CH + h, -k] + plan] if o["on"] else [[k, CH + h, -k] + plan, plan + [k, CH + h, -k]]):
+                    r = ev(dr, p)
+                    if r is not None and r[0] > bs:
+                        bs = r[0]
+                        best = (p, r)
+        self._mark(dr, 1)
+        if best is None:
+            return None
+        return (bs - dr.score, best[0], best[1])
+
+    def _insert_all(self, ks, noise=0.0):
+        """Greedy insertion of orders, best gain first. Returns the orders that found no place."""
+        act = [d for d in self.dl if d.alive]
+        left = list(ks)
+        table = {}
+        ins = self.ins
+        while left:
+            best = None
+            for k in left:
+                for d in act:
+                    key = (k, d.i)
+                    e = table.get(key)
+                    if e is None or e[0] != d.ver:
+                        g = ins.get(key)
+                        if g is not None and g[0] == d.ver and g[1] is None and g[2] > self.t:
+                            e = (d.ver, None)
+                        else:
+                            e = (d.ver, self._best_insert(d, k))
+                            if e[1] is None:
+                                ins[key] = (d.ver, None, self.t + 4)
+                        table[key] = e
+                    if e[1] is not None:
+                        g = e[1][0]
+                        if noise:
+                            g *= 1.0 + noise * (self.rng.random() - 0.5)
+                        if best is None or g > best[0]:
+                            best = (g, k, d, e[1])
+            if best is None:
+                break
+            _, k, d, e = best
+            self._set(d, e[1], e[2])
+            left.remove(k)
+        return left
+
+    def _strip(self, plan, ks):
+        out = [x for x in plan if x >= CH or abs(x) not in ks]
+        res = []
+        for j, x in enumerate(out):
+            if x >= CH and not (j + 1 < len(out)):
+                continue
+            res.append(x)
+        return res
+
+    def _improve(self, iters, pool):
+        rng = self.rng
+        act = [d for d in self.dl if d.alive]
+        if not act:
+            return
+        for _ in range(iters):
+            used = sorted({abs(x) for d in act for x in d.plan if x < 0 or x < CH})
+            if not used:
+                return
+            free = [k for k in pool if self.od[k] is not None]
+            seed = used[int(rng.random() * len(used))]
+            q = 1 + int(rng.random() * 4)
+            sx, sy = self.nx[seed], self.ny[seed]
+            oh = self.od[seed]["hub"]
+            rel = sorted((math.hypot(self.nx[k] - sx, self.ny[k] - sy) * (0.6 if self.od[k]["hub"] == oh else 1.0) * (0.5 + rng.random()), k)
+                         for k in used if k != seed)
+            out = [seed] + [k for _, k in rel[:q - 1]]
+            if rng.random() < 0.25:
+                d = act[int(rng.random() * len(act))]
+                out = sorted({abs(x) for x in d.plan if x < CH})
+                if not out:
+                    continue
+            so = set(out)
+            snap = [(d, d.plan, d.score, d.info) for d in act]
+            before = sum(d.score for d in act)
+            ok = True
+            for d in act:
+                if any(x < CH and abs(x) in so for x in d.plan):
+                    p = self._strip(d.plan, so)
+                    self._mark(d, -1)
+                    r = self._eval(d, p, True)
+                    self._mark(d, 1)
+                    if r is None:
+                        ok = False
+                        break
+                    self._set(d, p, r)
+            if ok:
+                extra = []
+                if free:
+                    for _k in range(min(2, len(free))):
+                        e = free[int(rng.random() * len(free))]
+                        if e not in so and e not in extra:
+                            extra.append(e)
+                self._insert_all(out + extra, 0.25 if rng.random() < 0.5 else 0.0)
+            if not ok or sum(d.score for d in act) < before + 1e-7:
+                for d, p, s, inf in snap:
+                    if d.plan is not p:
+                        self._mark(d, -1)
+                        d.plan, d.score, d.info = p, s, inf
+                        d.ver += 1
+                        self._mark(d, 1)
+            else:
+                now = {abs(x) for d in act for x in d.plan if x < CH}
+                pool[:] = [k for k in sorted(set(pool) | so) if k not in now]
+
+    # ------------------------------------------------------------------- tick
+    def decide(self, state):
+        try:
+            return self._filter(state, self._decide(state))
+        except Exception:
+            if self.STRICT:
+                raise
+            for d in self.drones.values():
+                d.plan = []
+                d.info = None
+            self.sig = None
+            try:
+                return self._filter(state, self._fallback(state))
+            except Exception:
+                return []
+
+    def _sync(self, state):
+        t = self.t = state["tick"]
+        for b in state["hub_blackouts"]:
+            self.black[b["id"]] = (self.hidx[b["hub_id"]], b["start_tick"], b["end_tick"])
+        self.blist = sorted(self.black.values())
+        for s in state["storms"]:
+            if s["surge_status"] == "CALM":
+                self.surge.pop(s["id"], None)
+            else:
+                e = self.surge.get(s["id"])
+                if e is None:
+                    e = (t + 10 if s["surge_status"] == "WARNING" else t, False, s["radius"])
+                fall = s["surge_status"] == "SURGE" and s["radius"] < e[2] - 0.5
+                if s["surge_status"] == "WARNING":
+                    fall = False
+                self.surge[s["id"]] = (e[0], e[1] or fall, s["radius"])
+        sig = (tuple((w["tick"], w["vx"], w["vy"]) for w in state["wind_forecast"]),
+               tuple(sorted(z["id"] for z in state["no_fly_zones"])),
+               tuple((s["id"], s["surge_status"], self.surge.get(s["id"], (0, 0))[1]) for s in state["storms"]))
+        stale = self.world is None or sig != self.sig
+        if not stale:
+            for s, q in zip(state["storms"], self.world.st[t]):
+                if abs(s["x"] - q[0]) + abs(s["y"] - q[1]) > 1.0 or abs(s["radius"] - q[2]) > 1.0:
+                    stale = True
+        if stale:
+            self.world = World(state, self.surge)
+            self.sig = sig
+            self.cache = [{}, {}, {}]
+            self.ins = {}
+        live = set()
+        for o in state["orders"]:
+            oid = o["id"]
+            k = self.onode.get(oid)
+            if k is None:
+                k = len(self.nx)
+                self.onode[oid] = k
+                self.nx.append(float(o["x"]))
+                self.ny.append(float(o["y"]))
+                for c in range(3):
+                    self.rad[c].append(19.9)
+                h = self.hidx[o["origin_hub_id"]]
+                pw = PW.get(o["priority"], 1.0)
+                val = float(o["base_reward"]) * pw
+                self.seen_val += val
+                self.seen_n += 1
+                work = (o["weight"] + 2.0) * math.hypot(o["x"] - self.nx[h], o["y"] - self.ny[h])
+                self.od.append({"id": oid, "w": float(o["weight"]), "pw": pw, "val": val, "dl": o["deadline_tick"],
+                                "e": o["expire_tick"], "span": float(max(1, o["deadline_tick"] - o["spawn_tick"])),
+                                "dec": float(o["decay_rate"]) if o["perishable"] else 0.0, "work": work * P["CW"],
+                                "hub": h, "fl": None, "on": False, "own": None})
+            q = self.od[k]
+            q["hub"] = self.hidx[o["hub_id"]]
+            q["fl"] = o["first_loaded_tick"]
+            q["on"] = o["status"] == "LOADED"
+            q["own"] = o["assigned_drone"] if q["on"] else None
+            live.add(k)
+        # expected total of all order values on this map, for turning rewards into points
+        frac = min(1.0, (t + 1) / 206.0)
+        avg = (self.seen_val + 270.0 * 12) / (self.seen_n + 12)
+        tot = max(130.0, min(215.0, (self.seen_n + 165.0 * 0.15) / (frac + 0.15))) + self.nhid * 0.5
+        self.K = 1.0 / (avg * tot)
+        self.avgp = avg * self.K * 700.0
+        vis = {z["id"] for z in state["recon_zones"]}
+        for zid, k in sorted(self.recon.items()):
+            q = self.od[k]
+            if q is None:
+                continue
+            if (q["a"] <= t and zid not in vis) or t > q["e"]:
+                self.od[k] = None
+                continue
+            q["val"] = P["RECON"] * self.avgp * q["n"]
+            if t >= q["a"] - 12:
+                live.add(k)
+        for oid, k in self.onode.items():
+            if k not in live and self.od[k] is not None:
+                self.od[k] = None
+        self.live = live
+        self.dl = []
+        for i, d in enumerate(state["drones"]):
+            q = self.drones.get(d["id"])
+            if q is None:
+                q = Drone()
+                q.id = d["id"]
+                q.i = i
+                q.c = CLS.index(d["drone_class"])
+                q.maxb = float(d["max_battery"])
+                q.cap = float(d["max_payload"])
+                q.plan = []
+                q.info = None
+                q.score = 0.0
+                q.ver = 0
+                self.drones[d["id"]] = q
+            q.alive = not d["crashed"]
+            q.x, q.y, q.bat, q.w = d["x"], d["y"], d["battery"] - 0.001, d["payload_weight"]
+            q.cargo = [self.onode[a] for a in d["cargo"] if a in self.onode]
+            q.hub = -1
+            for h in range(self.H):
+                if math.hypot(q.x - self.nx[h], q.y - self.ny[h]) <= 24.99:
+                    q.hub = h
+                    break
+            q.node = {}
+            self.dl.append(q)
+
+    def _decide(self, state):
+        self._sync(state)
+        od = self.od
+        for h in range(self.H):
+            self.occ[h] = [0] * (END + 90)
+        planned = set()
+        for d in self.dl:
+            d.info = None
+            if not d.alive:
+                d.plan = []
+                continue
+            car = set(d.cargo)
+            p = []
+            for x in d.plan:
+                if x >= CH:
+                    p.append(x)
+                    continue
+                k = abs(x)
+                o = od[k]
+                if o is None or k in planned and x > 0:
+                    continue
+                if o.get("rec"):
+                    p.append(x)
+                elif x > 0:
+                    if not o["on"]:
+                        p.append(x)
+                elif k in car or not o["on"]:
+                    p.append(x)
+            d.plan = self._strip(p, ())
+            planned |= {abs(x) for x in d.plan if x < CH}
+        for d in self.dl:
+            if not d.alive:
+                continue
+            plan = d.plan
+            r = self._eval(d, plan, True)
+            while r is None and plan:
+                # drop the least valuable order until the plan works again
+                ks = sorted({abs(x) for x in plan if x < CH}, key=lambda k: (od[k]["val"] * (3.0 if od[k]["on"] else 1.0), k))
+                if not ks:
+                    plan = []
+                else:
+                    plan = self._strip(plan, {ks[0]})
+                r = self._eval(d, plan, True)
+            if r is None:
+                r = (-5.0, ([], 0, self._nearest(d), self.t, d.bat))
+                plan = []
+            d.plan = plan
+            d.ver += 1
+            d.score, d.info = r
+            self._mark(d, 1)
+        inplan = {abs(x) for d in self.dl for x in d.plan if x < CH}
+        pool = []
+        for k in sorted(self.live - inplan):
+            o = od[k]
+            if o["own"] is not None and not self.drones[o["own"]].alive:
+                continue
+            pool.append(k)
+        pool.sort(key=lambda k: (not od[k]["on"], -od[k]["val"], k))
+        head = pool[:P["TOPN"]]
+        rest = pool[P["TOPN"]:]
+        if rest:
+            a = self.t % 3
+            head = head + rest[a::3]
+        left = self._insert_all(head)
+        inplan = {abs(x) for d in self.dl for x in d.plan if x < CH}
+        pool = [k for k in pool if k not in inplan]
+        self._improve(P["ITERS"], pool)
+        return self._act(state)
+
+    def _nearest(self, d):
+        return min(range(self.H), key=lambda h: (math.hypot(d.x - self.nx[h], d.y - self.ny[h]), h))
+
+    # -------------------------------------------------------------- execution
+    def _step(self, d, ax, ay):
+        """Exact result of MOVE(ax, ay) this tick: x, y, drain, no-fly hit."""
+        W = self.world
+        t = self.t
+        s = self.sp[d.c]
+        if any(math.hypot(d.x - q[0], d.y - q[1]) <= q[2] for q in W.st[t]):
+            s *= 0.55
+        act = [z for z in W.nfz if z[3] <= t <= z[4]]
+        if any(math.hypot(d.x - z[0], d.y - z[1]) <= z[2] for z in act):
+            s *= 0.5
+        dx, dy = ax - d.x, ay - d.y
+        m = math.hypot(dx, dy)
+        f = min(m, s) / m if m > 1e-6 else 0.0
+        nx = max(0.0, min(1000.0, d.x + dx * f + W.wx[t]))
+        ny = max(0.0, min(1000.0, d.y + dy * f + W.wy[t]))
+        mult = 2.4 if any(segment_intersects_circle(d.x, d.y, nx, ny, q[0], q[1], q[2] + 0.02) for q in W.st[t]) else 1.0
+        dr = (self.bd[d.c] + 0.035 * math.hypot(nx - d.x, ny - d.y) + 0.12 * d.w) * mult
+        hit = any(segment_intersects_circle(d.x, d.y, nx, ny, z[0], z[1], z[2] + 0.02) for z in act)
+        return nx, ny, dr + (6.0 if hit else 0.0), hit
+
+    def _aim(self, d, b):
+        """First MOVE target on the best path to node b, or None when it needs a no-fly hit."""
+        c = d.c
+        R = self.rad[c][b]
+        bx, by = self.nx[b], self.ny[b]
+        dd = math.hypot(bx - d.x, by - d.y)
+        n = int(dd / self.sp[c]) + 2
+        haz = self._near(d.x, d.y, bx, by, self.t, n)
+        stay = b >= self.H and not self.od[b].get("rec")
+        if haz:
+            r = self._path(d.x, d.y, bx, by, R, self.t, c, stay, haz, 16)
+        else:
+            r = self._sim(d.x, d.y, [(bx, by)], R, self.t, c, stay)
+        return r
+
+    def _safe_after(self, d, x, y, bat, w, t):
+        """Can the drone still reach a hub from (x, y), or hover to the end?"""
+        if bat - 0.6 * max(0, END - t) > 1.5:
+            return True
+        for h in range(self.H):
+            r = self._fly(x, y, h, t, d.c)
+            if r[1] + r[2] * w + 1.0 <= bat:
+                return True
+        return False
+
+    def _home(self, d, label):
+        best = None
+        for h in range(self.H):
+            r = self._aim(d, h)
+            if r[4] is None:
+                return self._dock(d, h, label)
+            f = r[1] + r[2] * d.w
+            key = (f + 1.0 > d.bat, r[3], r[0] * self.lam[d.c] + self._hubcost(h, min(END, self.t + r[0])) * self.lam[d.c], h)
+            if best is None or key < best[0]:
+                best = (key, r[4])
+        return {"type": "MOVE", "drone_id": d.id, "x": best[1][0], "y": best[1][1], "debug_label": label}
+
+    def _dock(self, d, h, label):
+        if d.bat < d.maxb - 0.01 and self.outage(h, self.t) < 0:
+            return {"type": "CHARGE", "drone_id": d.id, "hub_id": self.hubs[h]["id"], "debug_label": label}
+        return {"type": "IDLE", "drone_id": d.id, "debug_label": "wait_power" if self.outage(h, self.t) >= 0 else "ready"}
+
+    def _go(self, d, b, label):
+        r = self._aim(d, b)
+        if r[4] is not None:
+            nx, ny, dr, hit = self._step(d, r[4][0], r[4][1])
+            if not hit and dr + 0.01 < d.bat and self._safe_after(d, nx, ny, d.bat - dr, d.w, self.t + 1):
+                return {"type": "MOVE", "drone_id": d.id, "x": r[4][0], "y": r[4][1], "debug_label": label}
+        if d.hub >= 0:
+            return self._dock(d, d.hub, "hold")
+        return self._home(d, "divert")
+
+    def _act(self, state):
+        od = self.od
+        out = []
+        for d in self.dl:
+            if not d.alive:
+                continue
+            plan = d.plan
+            if not plan:
+                if d.hub >= 0:
+                    out.append(self._dock(d, d.hub, "top_up"))
+                else:
+                    out.append(self._home(d, "to_hub"))
+                continue
+            it = plan[0]
+            if it < 0:
+                k = -it
+                o = od[k]
+                if o.get("rec"):
+                    out.append(self._go(d, k, "scan_" + o["id"]))
+                elif math.hypot(d.x - self.nx[k], d.y - self.ny[k]) <= 19.999:
+                    out.append({"type": "DELIVER", "drone_id": d.id, "order_id": o["id"], "debug_label": "drop_" + o["id"]})
+                elif d.hub >= 0 and d.info[1] > 0:
+                    out.append(self._dock(d, d.hub, "charge_for_" + o["id"]))
+                else:
+                    out.append(self._go(d, k, "to_" + o["id"]))
+                continue
+            h = it - CH if it >= CH else od[it]["hub"]
+            if d.hub == h:
+                if d.info[1] > 0:
+                    out.append(self._dock(d, h, "charge"))
+                    continue
+                ids = []
+                for x in plan[1 if it >= CH else 0:]:
+                    if not 0 < x < CH or od[x]["hub"] != h:
+                        break
+                    ids.append(x)
+                if ids:
+                    out.append({"type": "LOAD", "drone_id": d.id, "hub_id": self.hubs[h]["id"],
+                                "order_ids": [od[x]["id"] for x in ids], "debug_label": "load_%d" % len(ids)})
+                    continue
+                d.plan = plan[1:]
+                nxt = d.plan[0] if d.plan else 0
+                if nxt < 0:
+                    out.append(self._go(d, -nxt, "to_" + od[-nxt]["id"]))
+                else:
+                    out.append(self._dock(d, h, "top_up"))
+                continue
+            if d.hub >= 0 and d.info[1] > 0:
+                out.append(self._dock(d, d.hub, "charge"))
+                continue
+            out.append(self._go(d, h, "fetch_" + self.hubs[h]["id"]))
+        return out
+
+    # ----------------------------------------------------------------- safety
+    def _fallback(self, state):
+        """Simple policy used only if the planner fails: go home, charge."""
+        if self.world is None or self.world.t > state["tick"] or not self.drones:
+            self._sync(state)
+        out = []
+        for d in self.dl:
+            if not d.alive:
+                continue
+            near = [k for k in d.cargo if self.od[k] is not None and math.hypot(d.x - self.nx[k], d.y - self.ny[k]) <= 19.9]
+            if near:
+                out.append({"type": "DELIVER", "drone_id": d.id, "order_id": self.od[near[0]]["id"], "debug_label": "fb_drop"})
+            elif d.hub >= 0:
+                go = [k for k in d.cargo if self.od[k] is not None]
+                out.append(self._go(d, go[0], "fb_go") if go and d.bat > 0.9 * d.maxb else self._dock(d, d.hub, "fb_charge"))
+            else:
+                out.append(self._home(d, "fb_home"))
+        return out
+
+    def _filter(self, state, acts):
+        """Last check of every action against the engine's rules. Illegal ones become IDLE."""
+        dr = {d["id"]: d for d in state["drones"]}
+        orders = {o["id"]: o for o in state["orders"]}
+        hubs = {h["id"]: h for h in state["hubs"]}
+        out = []
+        used = set()
+        taken = set()
+        for a in acts:
+            d = dr.get(a["drone_id"])
+            if d is None or d["crashed"] or a["drone_id"] in used:
+                if self.STRICT and d is not None and not d["crashed"]:
+                    raise ValueError("duplicate action %r" % (a,))
+                continue
+            used.add(a["drone_id"])
+            ok = True
+            ty = a["type"]
+            if ty == "MOVE":
+                a["x"] = float(a["x"])
+                a["y"] = float(a["y"])
+                ok = math.isfinite(a["x"]) and math.isfinite(a["y"]) and 0.0 <= a["x"] <= 1000.0 and 0.0 <= a["y"] <= 1000.0
+            elif ty in ("LOAD", "CHARGE"):
+                h = hubs[a["hub_id"]]
+                ok = math.hypot(d["x"] - h["x"], d["y"] - h["y"]) <= 24.998
+                if ok and ty == "LOAD":
+                    w = d["payload_weight"]
+                    ids = []
+                    for oid in a["order_ids"]:
+                        o = orders.get(oid)
+                        if o and o["status"] == "AVAILABLE" and o["hub_id"] == a["hub_id"] and oid not in taken and w + o["weight"] <= d["max_payload"] + 1e-7:
+                            ids.append(oid)
+                            taken.add(oid)
+                            w += o["weight"]
+                    if self.STRICT and len(ids) != len(a["order_ids"]):
+                        raise ValueError("bad load %r" % (a,))
+                    a["order_ids"] = ids
+                    ok = bool(ids)
+            elif ty == "DELIVER":
+                o = orders.get(a["order_id"])
+                ok = bool(o) and a["order_id"] in d["cargo"] and math.hypot(d["x"] - o["x"], d["y"] - o["y"]) <= 19.9995
+            if not ok:
+                if self.STRICT:
+                    raise ValueError("illegal action %r" % (a,))
+                a = {"type": "IDLE", "drone_id": a["drone_id"], "debug_label": "blocked"}
+            out.append(a)
+        return out
