@@ -20,5 +20,31 @@ Seed noise on 24 maps: about +/-5 on the mean, +/-10 on the score. Smaller diffe
 | 13 | Fleet mix 35/50/15 instead of 42/33/25 | dev2 | 577.0 (610.5) | 584.7 (618.4) | kept, wins 14/24 |
 | 14 | Discount on far-ahead value .005 / .01 | dev, dev2 | - | +2 on dev, -4 / -2 on dev2 | rejected: noise |
 | 15 | 11-13 together, v2 -> v3 | validation + public | 586.0 (635.5) | 589.4 (638.6) | accepted |
+| 16 | Hover-to-the-end check uses the storm forecast (2.4x drain) | validation | 1 crash | 0 crashes | kept, fixes the pad_shortage_2 crash |
+| 17 | Search bounded by evaluation count (per tick and per game) | stress maps | 25.6 s CPU worst | about 15 s | kept, public maps unchanged |
+| 18 | Fleet 25/60/15, 50/35/15, 40/60/0 | dev+dev2 | 570.7 (618.8) | 555.6 (601.5), 559.6 (610.4), 570.8 (615.2) | rejected / tie |
+| 19 | Runner price .9 / 1.3 | dev+dev2 | 618.8 | 611.6 / 615.2 | flat |
+| 20 | Search seed 1 / 2 | dev+dev2 | 618.8 | 615.5 / 616.1 | our seed is about 3 points lucky on these maps |
+| 21 | Plans of at most 6 stops | dev+dev2 | 618.8 | 615.4 | rejected |
+| 22 | 120 search rounds instead of 60 | dev+dev2 | 618.8 | 613.1 | rejected: more search does not help |
+| 23 | Idle drones move ahead of demand (threshold 1.5 / 2.5) | dev | 619.3 | 609.6 / 615.2 | rejected: costs battery, no extra value |
+| 24 | Home hubs: ignore pads / prefer central | dev | 619.3 | 619.0 / 618.6 | no effect |
+| 25 | Battery price .018 / earlier endgame fade | dev | 619.3 | 616.2 / 617.5 | rejected |
+| 26 | Full waiting cost for landing at a dead hub (after the freeze, holdout not used) | dev+dev2 | 618.8 | 618.8 | no effect, reverted |
+| 27 | Exact simulator for the leg in progress (after the freeze, holdout not used) | dev+dev2, 2 seeds | 618.8 / 615.5 | 614.4 / 614.9 | rejected: removes the dev_big_recon_3 crash, no gain in score |
+| 28 | Exact simulator only for the point-of-no-return check | dev+dev2, 2 seeds | 618.8 / 615.5 | 618.9 / 614.2 | rejected: tie |
+
+## Ablations of the frozen bot (dev+dev2, 48 maps, mean score change +/- standard error)
+- no ruin-and-recreate search: -54.7 +/- 4.3
+- (almost) no price on drone time: -21.2 +/- 2.9
+- recon zones worth nothing: -4.8 +/- 2.2
+
+## Frozen bot (commit f42f2d4)
+| Set | Score | Mean | Worst | Crashes | NFZ | Invalid |
+|---|---|---|---|---|---|---|
+| public (4) | 668.7 | 682.0 | 637.5 | 0 | 0 | 0 |
+| validation (24) | 585.1 | 632.4 | 474.6 | 0 | 0 | 0 |
+| holdout (16, opened once) | 575.2 | 617.4 | 476.7 | 1 | 0 | 0 |
+| starter on holdout | 147.7 | 185.7 | 59.1 | 113 | 88 | 0 |
 
 Probes (lab only, never in the bot): knowing orders 30 ticks early is worth about +18 to +28 mean; 40% more budget about +63.

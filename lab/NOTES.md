@@ -53,3 +53,8 @@ E = skyfleet/engine.py, S = skyfleet/scoring.py, V = skyfleet/validator.py, X = 
 - Hidden orders: 6-8 near the zone centre, mostly CRITICAL/URGENT, all from one hub.
 
 ## Baseline (starter bot, public): 200.95 / 176.90 / 215.88 / 100.22, aggregate 151.51, 8-10 crashes per map
+
+## Status at the freeze
+- Submitted bot = commit f42f2d4 = lab/safe/team_bot_final.py. Results and rejected ideas: lab/EXPERIMENTS.md. Video facts: lab/VIDEO_NOTES.md.
+- Known flaw: `_around` underestimates a leg that runs alongside a moving storm (31 planned, 44 real in dev_big_recon_3).
+- The holdout has been opened (once, plus one crash trace for the notes). Do not tune against it.
