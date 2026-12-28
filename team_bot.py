@@ -34,6 +34,7 @@ P = {
     "RECON": 0.35,      # value of a hidden order relative to an average visible one
     "OUT": 0.5,         # cost of ending at a blacked-out hub, share of LAM per tick
     "PADQ": 1.0,        # cost of ending at a crowded hub
+    "WTICK": 12000, "WBASE": 90000, "WRATE": 3000,   # search stops at these evaluation counts (per tick, per game)
     "TOPN": 10,         # unplanned orders retried per tick
     "SEED": 20261228,
     "FLEET": None,
@@ -178,6 +179,7 @@ class SkyFleetController:
         self.sr = [float(DRONE_SPECS[c]["sensor_radius"]) - 1.0 for c in CLS]
         self.mb = [float(DRONE_SPECS[c]["max_battery"]) for c in CLS]
         self.rad = [[24.9] * self.H for _ in CLS]
+        self.work = 0
         self.lam = [P["LAM"] * P["LAM_S"], P["LAM"] * P["LAM_R"], P["LAM"] * P["LAM_H"]]
         self.cum = [0.0]
         for i in range(END + 90):
@@ -668,6 +670,7 @@ class SkyFleetController:
 
     def _eval(self, dr, items, full=False):
         """Score a plan in points. Returns (score, info) or None when it is infeasible."""
+        self.work += 1
         c = dr.c
         od = self.od
         t = self.t
@@ -959,7 +962,11 @@ class SkyFleetController:
         act = [d for d in self.dl if d.alive]
         if not act:
             return
+        # work limits are counted in plan evaluations, never in seconds, so replays stay identical
+        stop = min(self.work + P["WTICK"], max(P["WBASE"] + P["WRATE"] * (self.t + 1), self.work + 300))
         for _ in range(iters):
+            if self.work >= stop:
+                return
             used = sorted({abs(x) for d in act for x in d.plan if x < 0 or x < CH})
             if not used:
                 return
