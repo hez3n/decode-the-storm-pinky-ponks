@@ -34,6 +34,9 @@ P = {
     "RECON": 0.35,      # value of a hidden order relative to an average visible one
     "OUT": 0.5,         # cost of ending at a blacked-out hub, share of LAM per tick
     "PADQ": 1.0,        # cost of ending at a crowded hub
+    "ZHUB": 1,        # never plan to land at, or leave from, a hub while a no-fly zone covers it
+    "SURG": 2,        # a surge that outlives the usual 55 ticks is assumed to last this much longer
+    "SAFEX": 1,       # point-of-no-return check with the step simulator
     "WTICK": 12000, "WBASE": 90000, "WRATE": 3000,   # search stops at these evaluation counts (per tick, per game)
     "TOPN": 10,         # unplanned orders retried per tick
     "SEED": 20261228,
@@ -101,7 +104,7 @@ class World:
                     s0, falling = c[8][:2]
                     if falling:
                         r = max(c[5], c[4] - (c[6] - c[5]) / 5.0 * (i - t))
-                    elif i <= s0 + 55:
+                    elif i <= max(s0 + 55, t + P["SURG"]):
                         r = c[5] + (c[6] - c[5]) * max(0.0, min(1.0, (i - s0) / 5.0))
                 row.append((c[0], c[1], r))
             self.st[i] = tuple(row)
@@ -462,6 +465,11 @@ class SkyFleetController:
             rr = z[2] + 3.0
             u = hx * ux + hy * uy
             p2 = hx * hx + hy * hy - u * u
+            if P["ZHUB"] and p2 + u * u <= (z[2] + 0.02) ** 2:
+                out = u + math.sqrt(max(0.0, z[2] * z[2] - p2))
+                if z[4] >= t0 and z[3] <= t0 + min(n, int(out / max(1.0, L / n) + 1.0)):
+                    hits += 1
+                continue
             if p2 >= rr * rr:
                 continue
             half = math.sqrt(rr * rr - p2)
@@ -637,6 +645,8 @@ class SkyFleetController:
             f = fuel + r[1] + r[2] * w
             ta = t + r[0]
             sl = bat - f - mg - (P["MWIND"] * max(0, ta - self.t - 20) if mg > 2.0 else 0.0)
+            if r[3] and P["ZHUB"]:
+                sl = min(sl, -30.0)
             cost = lam * (cum[ta if ta < END else END] - cum[t if t < END else END]) + f * fc + r[3] * 7.0
             if best is not None and sl >= 0.0 and cost >= best[0] + 1.0:
                 continue
@@ -1075,12 +1085,14 @@ class SkyFleetController:
                 self.surge.pop(s["id"], None)
             else:
                 e = self.surge.get(s["id"])
+                if P["SURG"] and e is not None and s["surge_status"] == "WARNING" and e[3] == "SURGE":
+                    e = None
                 if e is None:
-                    e = (t + 10 if s["surge_status"] == "WARNING" else t, False, s["radius"])
+                    e = (t + 10 if s["surge_status"] == "WARNING" else t, False, s["radius"], "")
                 fall = s["surge_status"] == "SURGE" and s["radius"] < e[2] - 0.5
                 if s["surge_status"] == "WARNING":
                     fall = False
-                self.surge[s["id"]] = (e[0], e[1] or fall, s["radius"])
+                self.surge[s["id"]] = (e[0], e[1] or fall, s["radius"], s["surge_status"])
         sig = (tuple((w["tick"], w["vx"], w["vy"]) for w in state["wind_forecast"]),
                tuple(sorted(z["id"] for z in state["no_fly_zones"])),
                tuple((s["id"], s["surge_status"], self.surge.get(s["id"], (0, 0))[1]) for s in state["storms"]))
@@ -1317,6 +1329,15 @@ class SkyFleetController:
             r = self._sim(d.x, d.y, [(bx, by)], R, self.t, c, stay, nxt=self._next_stop(d, b) if P["NXT"] and not self.od_rec(b) else None)
         return r
 
+    def _true_leg(self, x, y, b, t, c):
+        """Step-by-step cost of a leg that passes near a hazard, or None when the way is clear."""
+        bx, by = self.nx[b], self.ny[b]
+        n = int(math.hypot(bx - x, by - y) / self.sp[c]) + 2
+        haz = self._near(x, y, bx, by, t, n)
+        if not haz:
+            return None
+        return self._path(x, y, bx, by, self.rad[c][b], t, c, b >= self.H and not self.od[b].get("rec"), haz, 6)
+
     def od_rec(self, b):
         return b >= self.H and bool(self.od[b].get("rec"))
 
@@ -1334,8 +1355,10 @@ class SkyFleetController:
             return True
         for h in range(self.H):
             r = self._fly(x, y, h, t, d.c)
-            if r[1] + r[2] * w + 1.0 <= bat:
-                return True
+            if r[1] + r[2] * w + 1.0 <= bat and not (r[3] and P["ZHUB"]):
+                q = self._true_leg(x, y, h, t, d.c) if P["SAFEX"] else None
+                if q is None or q[3] == 0 and q[1] + q[2] * w + 0.5 <= bat:
+                    return True
         return False
 
     def _home(self, d, label):

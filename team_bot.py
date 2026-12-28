@@ -35,8 +35,6 @@ P = {
     "OUT": 0.5,         # cost of ending at a blacked-out hub, share of LAM per tick
     "PADQ": 1.0,        # cost of ending at a crowded hub
     "ZHUB": 1,        # never plan to land at, or leave from, a hub while a no-fly zone covers it
-    "TRACK": 1,       # follow each storm tick by tick when estimating a leg
-    "TRKM": 1.0, "TRKD": [1.25], "TRKS": 0.3,   # its storm margin, detour widths, and the smallest saving worth looking for
     "SURG": 2,        # a surge that outlives the usual 55 ticks is assumed to last this much longer
     "SAFEX": 1,       # point-of-no-return check with the step simulator
     "WTICK": 12000, "WBASE": 90000, "WRATE": 3000,   # search stops at these evaluation counts (per tick, per game)
@@ -185,7 +183,6 @@ class SkyFleetController:
         self.mb = [float(DRONE_SPECS[c]["max_battery"]) for c in CLS]
         self.rad = [[24.9] * self.H for _ in CLS]
         self.work = 0
-        self.steps = 0
         self.lam = [P["LAM"] * P["LAM_S"], P["LAM"] * P["LAM_R"], P["LAM"] * P["LAM_H"]]
         self.cum = [0.0]
         for i in range(END + 90):
@@ -492,13 +489,7 @@ class SkyFleetController:
         s = L / n if n else 1.0
         xt = 0.0
         tr = t0 + n
-        if P["TRACK"] and W.st[t0]:
-            q = self._ride_storms(x, y, ex, ey, L, n, s, t0, c, lam, cb)
-            if q is not None:
-                xt = q[0]
-                fb += q[1]
-                fw += q[2]
-        for j, q in enumerate(W.st[t0]) if not P["TRACK"] else ():
+        for j, q in enumerate(W.st[t0]):
             m = W.st[t0 + n // 2][j]
             hx = m[0] - x
             hy = m[1] - y
@@ -543,108 +534,6 @@ class SkyFleetController:
                 fb += extra / s * self.bd[c]
                 fw += 0.12 * extra / s
         return (n, fb, fw, hits)
-
-    def _ride(self, x, y, pts, s, t0, c, lim, lam, cb, js):
-        """Fly straight lines through pts at ground speed s among the moving storms: (ticks, fuel, fuel per kg, first storm hit)."""
-        st = self.world.st
-        self.steps += 1
-        base = self.bd[c]
-        slow = max(3.0, s - 0.45 * self.sp[c])
-        mg = P["TRKM"]
-        ex, ey = pts[-1]
-        i = 0
-        fb = fw = 0.0
-        hit = None
-        gx, gy = pts[0]
-        k = 0
-        while i < 60:
-            dx = gx - x
-            dy = gy - y
-            d = math.sqrt(dx * dx + dy * dy)
-            if d < 0.5:
-                k += 1
-                if k == len(pts):
-                    break
-                gx, gy = pts[k]
-                continue
-            v = s
-            near = None
-            row = st[t0 + i]
-            for j in js:
-                m = row[j]
-                hx = m[0] - x
-                hy = m[1] - y
-                q = hx * hx + hy * hy
-                u = m[2] + s + mg
-                if q <= u * u:
-                    if near is None:
-                        near = [(hx, hy, m)]
-                    else:
-                        near.append((hx, hy, m))
-                    if q <= m[2] * m[2]:
-                        v = slow
-            if v > d:
-                v = d
-            ux = dx / d
-            uy = dy / d
-            mult = 1.0
-            for hx, hy, m in near or ():
-                u = hx * ux + hy * uy
-                u = 0.0 if u < 0.0 else v if u > v else u
-                if (hx - u * ux) ** 2 + (hy - u * uy) ** 2 <= (m[2] + mg) ** 2:
-                    mult = 2.4
-                    if hit is None:
-                        hit = m
-                    break
-            fb += mult * (base + 0.035 * v)
-            fw += 0.12 * mult
-            x += ux * v
-            y += uy * v
-            i += 1
-            if i * lam + fb * cb > lim:
-                break
-        return i, fb, fw, hit
-
-    def _ride_storms(self, x, y, ex, ey, L, n, s, t0, c, lam, cb):
-        """Extra (ticks, fuel, fuel per kg) that moving storms add to a straight leg, by the best of crossing and four detours."""
-        st = self.world.st
-        a = st[t0]
-        b = st[t0 + n]
-        js = []
-        for j in range(len(a)):
-            p = a[j]
-            q = b[j]
-            rr = max(p[2], q[2]) + 0.5 * math.hypot(p[0] - q[0], p[1] - q[1]) + 6.0
-            mx = 0.5 * (p[0] + q[0]) - x
-            my = 0.5 * (p[1] + q[1]) - y
-            u = (mx * (ex - x) + my * (ey - y)) / (L * L) if L > 1e-6 else 0.0
-            u = 0.0 if u < 0.0 else 1.0 if u > 1.0 else u
-            if (mx - u * (ex - x)) ** 2 + (my - u * (ey - y)) ** 2 <= rr * rr:
-                js.append(j)
-        if not js:
-            return None
-        best = self._ride(x, y, ((ex, ey),), s, t0, c, INF, lam, cb, js)
-        if best[3] is None:
-            return None
-        m = best[3]
-        bc = best[0] * lam + best[1] * cb
-        ux = (ex - x) / L if L > 1e-6 else 1.0
-        uy = (ey - y) / L if L > 1e-6 else 0.0
-        if bc - n * lam - (n * self.bd[c] + 0.035 * L) * cb < P["TRKS"]:
-            sides = ()
-        else:
-            sides = (1.0, -1.0) if (m[1] - y) * ux - (m[0] - x) * uy < 0.0 else (-1.0, 1.0)
-        for g in P["TRKD"]:
-            for sg in sides:
-                wx = m[0] - uy * (m[2] + 4.0) * g * sg
-                wy = m[1] + ux * (m[2] + 4.0) * g * sg
-                if 2.0 < wx < 998.0 and 2.0 < wy < 998.0:
-                    q = self._ride(x, y, ((wx, wy), (ex, ey)), s, t0, c, bc, lam, cb, js)
-                    qc = q[0] * lam + q[1] * cb
-                    if qc < bc - 1e-9:
-                        bc = qc
-                        best = q
-        return max(0, best[0] - n), max(0.0, best[1] - n * self.bd[c] - 0.035 * L), max(0.0, best[2] - 0.12 * n)
 
     @staticmethod
     def _tangent(hx, hy, gx, gy, r):
@@ -791,8 +680,7 @@ class SkyFleetController:
 
     def _eval(self, dr, items, full=False):
         """Score a plan in points. Returns (score, info) or None when it is infeasible."""
-        self.work += 1 + 3 * self.steps
-        self.steps = 0
+        self.work += 1
         c = dr.c
         od = self.od
         t = self.t
