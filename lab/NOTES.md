@@ -58,3 +58,9 @@ E = skyfleet/engine.py, S = skyfleet/scoring.py, V = skyfleet/validator.py, X = 
 - Submitted bot = commit f42f2d4 = lab/safe/team_bot_final.py. Results and rejected ideas: lab/EXPERIMENTS.md. Video facts: lab/VIDEO_NOTES.md.
 - Known flaw: `_around` underestimates a leg that runs alongside a moving storm (31 planned, 44 real in dev_big_recon_3).
 - The holdout has been opened (once, plus one crash trace for the notes). Do not tune against it.
+
+## Status after round 2
+- Submitted bot = `TEAM_CODE.py` = `team_bot.py` = `lab/safe/round2_final.py`. Round 1 fallback: `lab/safe/round1_bot.py`.
+- Fixed: hub under a no-fly zone, return check with the step simulator, back-to-back surges, forecast lookup past the end.
+- Known and left alone: two hubs closer than 50 units can make a drone hold; idle drones sometimes use a pad another drone needs (tested, no gain).
+- Both holdouts have been opened. Python 3.9.13 is installed (`py -3.9`, use `lab/py39.py`).

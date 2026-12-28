@@ -1,0 +1,7 @@
+lab/safe/round1_bot.py                   mean  627.8 w25  486.9 score  569.5 | val 253 sla 135 eff 104 safe 125.0 early 12 | crashes 0 nfz 0 inv 0 err 0 | cpu 9.1/16.4 tick 374
+     big_recon 699 (+0)  few_pads 644 (+0)  heavy 480 (+0)  low_budget 658 (+0)  plain 561 (+0)  rot_blackout 672 (+0)  spokes 600 (+0)  spread 710 (+0)
+     bad: 
+TEAM_CODE.py                             mean  629.4 w25  488.3 score  570.9 | diff  +1.6 +/-2.2 (+0.7se) A  +0.3 B  +3.0 | val 254 sla 135 eff 103 safe 125.0 early 12 | crashes 0 nfz 0 inv 0 err 0 | cpu 8.9/14.8 tick 335
+     big_recon 703 (+5)  few_pads 657 (+13)  heavy 476 (-4)  low_budget 646 (-11)  plain 565 (+5)  rot_blackout 675 (+3)  spokes 603 (+2)  spread 710 (+0)
+     bad: 
+59s, 24 maps

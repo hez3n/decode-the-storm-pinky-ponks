@@ -21,7 +21,7 @@ if __name__ == "__main__":
         r = R[i * n:(i + 1) * n]; T = [x["total"] for x in r]; d = [x - y["total"] for x, y in zip(T, base)]; w = sorted(T)[:max(1, n // 4)]; m = sum(T) / n; ok = [x for x in r if "error" not in x]; g = lambda k: sum(x[k] for x in ok) / max(1, len(ok))
         mu, se = stats(d); s = f"{b[-40:]:<41}mean {m:6.1f} w25 {sum(w)/len(w):6.1f} score {.7*m+.3*min(T):6.1f}"
         if i: s += f" | diff {mu:+5.1f} +/-{se:3.1f} ({mu/se if se else 0:+.1f}se) A {stats([x for x, q in zip(d, isB) if not q] or [0])[0]:+5.1f} B {stats([x for x, q in zip(d, isB) if q] or [0])[0]:+5.1f}"
-        print(s + f" | val {g('val'):.0f} sla {g('sla'):.0f} eff {g('eff'):.0f} safe {g('safe'):.1f} early {g('early'):.0f} | crashes {sum(x['cr'] for x in ok)} nfz {sum(x['nfz'] for x in ok)} inv {sum(x['inv'] for x in ok)} err {n-len(ok)} | cpu {g('cpu'):.1f}/{max(x['cpu'] for x in ok):.1f} tick {max(x['tick'] for x in ok):.0f}")
+        print(s + f" | val {g('val'):.0f} sla {g('sla'):.0f} eff {g('eff'):.0f} safe {g('safe'):.1f} early {g('early'):.0f} | crashes {sum(x['cr'] for x in ok)} nfz {sum(x['nfz'] for x in ok)} inv {sum(x['inv'] for x in ok)} err {n-len(ok)} | cpu {g('cpu'):.1f}/{max([x['cpu'] for x in ok] or [0]):.1f} tick {max([x['tick'] for x in ok] or [0]):.0f}")
         for x in r:
             if "error" in x: print("   ", x["map"], x["error"], x["tb"][-300:])
         if a.tags:

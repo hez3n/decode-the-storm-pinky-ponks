@@ -11,14 +11,14 @@ Length 3-5 minutes. Own voice or written captions; AI voiceover is not allowed. 
 |---|---|---|---|
 | Fleet | Budget split 35% Scout / 50% Runner / 15% Heavy. On $1000: 5 S, 4 R, 1 H | 25/60/15 | -17.3 mean (48 maps) |
 | | | 50/35/15 | -8.4 mean |
-| | | No Heavy (40/60/0) | -3.6 mean, same score: a tie. We kept one Heavy because heavy-cargo maps were 34 points better with it |
+| | | No Heavy (45/55/0) | A tie on average (+5.1 +/- 4.8 on 32 new maps). Without the Heavy, heavy-cargo maps drop about 50 points; we keep one as insurance for the worst map |
 | | | 30% Scout / 20% Runner / 50% Heavy (earlier bot version, 24 maps) | -27 mean |
 | Routing | Every drone holds a multi-stop plan. Each tick: insert new orders at the best place, then 60 rounds of "remove some orders, re-insert them better" | Insertion only | -54.7 +/- 4.3 mean, and three times as many late orders (24.7 vs 8.0 per map) |
 | | | 120 rounds | -5.7 +/- 2.9: more search did not help |
 | Priority | Order value in real score points (priority x reward x freshness, late = half value and no SLA), minus a price for each tick of drone time | Practically no price on time | -21.2 +/- 2.9 mean, late orders double |
 | Battery | Reserve of 4 units when planning a trip, 1 unit once under way, plus 0.4 per tick beyond the 20-tick wind forecast | Reserve of 2 (earlier version, 24 maps) | -5 mean and 2 crashes |
 | Hazards | Copy of the engine's movement rules, stepped along the real storm, wind and no-fly schedule | - | 17,276 steps checked against the engine: 0 mismatches |
-| Recon | A hidden order counts as 35% of an average order | Ignore recon | -4.8 +/- 2.2 mean |
+| Recon | A hidden order counts as 35% of an average order | Ignore recon | Unclear: -4.8 +/- 2.2 on 48 older maps, +2.6 +/- 2.8 on 32 newer ones |
 
 Why one Heavy: speed 22 is too slow to change hubs before most deadlines expire. We accept losing most cargo above 7.5 kg.
 
@@ -45,33 +45,44 @@ Load the baseline as run A and the final as run B: `...` menu -> Compare runs. `
 
 ## 3. Generalisation (20%)
 
-- 88 synthetic maps from our own generator, in 8 themes: mixed, tight budget, heavy cargo, few pads, rolling blackouts, spread-out hubs, big recon, everything at once.
-- 48 for tuning, 24 to accept or reject changes, 16 kept closed until the bot was frozen and then opened **once**.
-- Nothing in the bot depends on a map: no hub names, coordinates or order lists.
+- Two independent map generators. The second was written after the first bot was frozen, with different hub layouts, order clusters, spawn waves, weights and hazard paths.
+- The bot uses no hub names, coordinates or order lists.
+- **The best story: the second generator found a weakness the first could not.** A no-fly zone on top of a hub appeared on none of our first maps. On the new ones the round 1 bot lost 14 drones and had 16 no-fly hits on 64 maps. After the fix: 1 crash, 0 hits.
 
-| Set | Score | Mean | Worst map |
-|---|---|---|---|
-| Validation (24) | 585.1 | 632.4 | 474.6 (spread-out hubs) |
-| Holdout (16) | 575.2 | 617.4 | 476.7 (spread-out hubs) |
-| Starter on holdout | 147.7 | 185.7 | 59.1 |
+| Set | Round 1 mean | Round 2 mean | Round 2 worst quarter | Crashes |
+|---|---|---|---|---|
+| validation2 (64, both generators) | 619.2 | 627.7 | 520.4 | 14 -> 1 |
+| Storm-heavy maps (112) | 585.5 | 587.1 | 474.4 | 15 -> 6 |
+| Final holdout (24, opened once to decide) | 627.8 | 629.4 | 488.3 | 0 -> 0 |
 
-- Better than the starter on 16 of 16 holdout maps.
-- Holdout best to worst: big recon 734.8, spread-out hubs 476.7.
-- Stress tests: 3x the orders, one hub only, 3x the storms, $240 budget, non-ASCII hub names: no errors, no invalid actions. Two drones crashed on one single-hub map, and there were 2 no-fly hits on one 3x-storm map.
-- With 35-45 faults injected per game, the fallback still scored 496-557.
-- CPU about 4-6 s of the 30 s limit on public maps. Search is limited by counting work, not by time, so replays are identical.
+- On the final holdout the two bots tie (+1.6 +/- 2.2). The gain from round 2 is safety, not a higher score on ordinary maps.
+- Stress tests, 27 of 27 runs without errors or invalid actions: 3x orders, one hub, 3x storms, $240 budget, non-ASCII hub names, injected faults.
+- The emergency fallback fired 0 times on 32 validation maps.
+- CPU: 3-5 s of the 30 s limit on public maps, 14.7 s on the heaviest storm map we measured alone. Search is limited by counting work, so replays are identical.
+
+### What each feature is worth (switched off one at a time, 32 maps, both generators)
+| Switched off | Change in mean score |
+|---|---|
+| Re-planning search (remove and re-insert orders) | -51.7 +/- 6.3 |
+| Price on drone time | -11.2 +/- 4.3 |
+| Round 2 safety fixes (64 maps) | -8.5 +/- 3.7, and 14 crashes instead of 1 |
+| Recon | +2.6 +/- 2.8 (no measurable value here) |
+| The one Heavy | +5.1 +/- 4.8 (tie; insurance only) |
+
+### An idea that failed
+We tracked every storm tick by tick in the planner's quick estimate. It was more accurate and nearly removed crashes, but the bot became too cautious and scored 3-6 points less than the simpler fix. We dropped it.
 
 ## 4. Honest limitations (15%)
 
-- **Heavy cargo is mostly lost.** Orders above 7.5 kg that expire are worth about 19% of all value on the map (24 maps).
-- **Runner-weight orders:** about 9% of map value expires and 2% arrives late.
-- **Spread-out hubs are our weakest maps** (475, 477, 509, 510 and 600 on the five in validation and holdout).
-- **Blackouts are announced only 15 ticks ahead**, so drones already flying can end up stuck at a dead hub (moment 5). Charging the full wait in the planner changed nothing (+0.0 +/- 1.4).
-- **A few drones still run out of battery:** 1 crash in 48 tuning maps, 1 in 16 holdout maps. The one we traced (tuning map `dev_big_recon_3`, D03_R, ticks 64-77) flew alongside a moving storm. The planner's quick estimate said 31 battery, the real cost was 44. Using the exact simulator there removed the crash but did not raise the average score, so we left it out.
-- **It only reacts.** Knowing orders 30 ticks early would add about 18-28 points. Sending idle drones ahead of demand made it worse (-4 to -10).
-- **The synthetic maps are our own guess** at the private ones, built from the four public maps.
-- **Python 3.9 was not tested by running it.** Checked by parsing with 3.9 rules; run on 3.13 and 3.15.
+- **Heavy cargo:** 13.4% of map value is heavy orders we never take (34% on heavy-cargo maps).
+- **Lighter orders:** 14.6% of value is never picked up and 5.9% arrives late, while drones sit idle 27% of the time. They are often at the wrong hub. Sending them ahead of demand did not help in any test.
+- **Weakest maps:** heavy cargo and long-distance hub layouts.
+- **Some drones still crash:** 6 on 112 storm-heavy maps, 1 on 64 mixed maps. In the storm cases the drone was already flying back to a hub when wind and storms made the trip longer than its battery.
+- **Blackouts are announced only 15 ticks ahead**, so drones already flying can end up stuck at a dead hub (moment 5).
+- **Both generators are our own guesses** at the private maps.
+- **Python 3.9:** the bot runs there with the same scores on the public maps. The kit's own checker does not run on 3.9 (it needs `ast.MatchClass`, added in 3.10).
 
 ### How AI was used (edit this to match what you did)
+- An independent AI reviewer audited the bot against the engine: positions and battery matched on 64,408 of 64,409 moves.
 - Claude Code (Anthropic) read the engine, wrote the controller, the map generator and the test tools, and ran the experiments, from a written brief by the team that set the goals, phases, rules and acceptance test.
 - Every number above comes from a run on our machine. Full log: `lab/EXPERIMENTS.md`, including the rejected ideas.

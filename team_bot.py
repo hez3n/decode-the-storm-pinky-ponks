@@ -420,6 +420,7 @@ class SkyFleetController:
     def _fly(self, x, y, b, t0, c):
         """(ticks, fuel, fuel per kg, hits) from a point to node b."""
         W = self.world
+        t0 = min(t0, END + 8)   # the forecast tables end at END + 90
         bx = self.nx[b]
         by = self.ny[b]
         R = self.rad[c][b]

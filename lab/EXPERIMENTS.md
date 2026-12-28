@@ -48,3 +48,36 @@ Seed noise on 24 maps: about +/-5 on the mean, +/-10 on the score. Smaller diffe
 | starter on holdout | 147.7 | 185.7 | 59.1 | 113 | 88 | 0 |
 
 Probes (lab only, never in the bot): knowing orders 30 ticks early is worth about +18 to +28 mean; 40% more budget about +63.
+
+# Round 2 (paired comparisons, mean difference +/- standard error; lab/pair.py)
+
+New map sets: `generate_b.py` is a second generator with a different design (demand towns, spawn waves, smooth wind, crossing storms, no-fly zones that may cover a hub, overlapping blackouts).
+tune_b 32, validation2 64 (32 per generator), storm 112, holdout2 24 (12 per generator). The old holdout moved into validation.
+
+| # | Change | Set | Difference | Crashes / no-fly hits | Verdict |
+|---|---|---|---|---|---|
+| R1 | Hub under a no-fly zone counts as closed + exact return check + surge reset | validation2 | +8.5 +/- 3.7 (first gen -2.0, second +19.1) | 14 / 16 -> 1 / 0 | kept (safety) |
+| | same | storm, 112 maps | +1.6 +/- 1.4 | 15 / 13 -> 6 / 1 | kept |
+| | same | old validation + public, 44 maps | -1.2 +/- 1.2 | 1 / 0 -> 0 / 0 | kept |
+| R2 | R1 + storm tracked tick by tick in the quick estimate | validation2 | +5.7 +/- 4.6 | 0 / 0 | rejected: 3-6 points worse than R1 alone |
+| | same | storm, 112 maps | -1.3 +/- 2.2 | 1 / 1 | rejected |
+| R3 | Fleet 30/40/30 | tune_b + dev, 28 maps | -16.8 +/- 4.6 | | rejected |
+| R4 | No Heavy, 50/50/0 | same | -2.5 +/- 5.5 (heavy tags -46 and -54, relay and blackout tags up to +40) | | tie; config does not show weights, so no rule can pick |
+| R5 | Deadline risk grows with look-ahead, .15 / .4 | tune_b + dev; dev2 | +2.3 +/- 2.0 / -0.9; -2.6 +/- 3.6 / -2.2 | | rejected: noise |
+| R6 | End trips at hubs with more demand per drone | tune_b + dev | -1.1 +/- 2.1 | | rejected |
+| R7 | Cheaper Heavy time (1.0 instead of 1.6) | tune_b + dev | -2.4 +/- 2.3 | | rejected |
+| R8 | Clamp the forecast lookup past the end of the game (IndexError found by the sensitivity test) | 88 maps | +0.0 +/- 0.0 | | kept (bug fix) |
+
+Not tried: rollout look-ahead. Plans are already scored by stepping known orders and forecast hazards, and doubling the search (round 1, #22) did not help.
+
+## Sensitivity (28 maps): LAM -20% -5.0 +/- 2.8; MARGIN +20% -3.1 +/- 2.6; MARGIN -20% -4.7 +/- 3.2.
+LAM +20% hit the R8 bug on one map (that map scored 0), so its average is not usable.
+
+## Final comparison
+| Set | Round 1 mean / worst quarter | Round 2 mean / worst quarter | Difference | Crashes |
+|---|---|---|---|---|
+| public (4) | 682.0 / 637.5 | 682.0 / 637.5 | identical replays | 0 -> 0 |
+| validation2 (64) | 619.2 / 510.4 | 627.7 / 520.4 | +8.5 +/- 3.7 | 14 -> 1 |
+| storm (112) | 585.5 / 470.6 | 587.1 / 474.4 | +1.6 +/- 1.4 | 15 -> 6 |
+| **holdout2 (24, opened once for the decision)** | 627.8 / 486.9 | 629.4 / 488.3 | +1.6 +/- 2.2 | 0 -> 0 |
+(holdout2 was run again after R8 only to confirm identical scores.)
