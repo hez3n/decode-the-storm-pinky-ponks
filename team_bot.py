@@ -23,6 +23,9 @@ P = {
     "MARGIN": 4.0,      # battery left on arrival at a hub
     "EJECT": 0.4,       # share of search rounds that push orders out for a better one
     "MSOFT": 1.0,       # the same margin once the trip is under way
+    "MWIND": 0.4,       # extra battery per tick flown beyond the wind forecast
+    "HYS": 0.0,         # points a re-plan must gain before it replaces the current plan
+    "HUBV": 0.0,        # pull towards hubs with more demand than drones (ticks)
     "ITERS": 14,        # local-search rounds per tick
     "MAXLEN": 10,       # longest plan, in stops
     "RECON": 0.35,      # value of a hidden order relative to an average visible one
@@ -178,6 +181,8 @@ class SkyFleetController:
             f = max(0.0, min(1.0, (i - P["T1"]) / float(max(1, P["T2"] - P["T1"]))))
             self.cum.append(self.cum[-1] + 1.0 + (P["WE"] - 1.0) * f)
         self.onode = {}
+        self.pull = [0.0] * self.H
+        self.spawnhub = [-1] * self.H
         self.od = [None] * self.H
         self.recon = {}
         self.drones = {}
@@ -194,6 +199,7 @@ class SkyFleetController:
             self.recon[z["id"]] = k
             self.nx.append(float(z["x"]))
             self.ny.append(float(z["y"]))
+            self.spawnhub.append(-1)
             for c in range(3):
                 self.rad[c].append(self.sr[c])
             self.od.append({"id": z["id"], "rec": True, "a": z["active_tick"], "e": z["expire_tick"],
@@ -603,7 +609,7 @@ class SkyFleetController:
             if r[3]:
                 return None
             fu = fuel + r[1] + r[2] * w
-            return (t + r[0], bat - fu, w, val, hub, i, fu, bat - fu - mg)
+            return (t + r[0], bat - fu, w, val, hub, i, fu, bat - fu - mg - (P["MWIND"] * max(0, t + r[0] - self.t - 20) if mg > 2.0 else 0.0))
         best = None
         cum = self.cum
         for hub in range(self.H):
@@ -616,7 +622,7 @@ class SkyFleetController:
                 r = self._leg(c, node, hub, t)
             f = fuel + r[1] + r[2] * w
             ta = t + r[0]
-            sl = bat - f - mg
+            sl = bat - f - mg - (P["MWIND"] * max(0, ta - self.t - 20) if mg > 2.0 else 0.0)
             cost = lam * (cum[ta if ta < END else END] - cum[t if t < END else END]) + f * (P["CB"] + lam * P["BATV"] / 9.0) + self._hubcost(hub, ta) * lam + r[3] * 7.0
             if sl < 0.0:
                 cost += 1000.0 - sl
@@ -633,7 +639,7 @@ class SkyFleetController:
         if t >= END:
             return 0.0
         e = self.outage(h, t)
-        c = P["OUT"] * min(15, e - t + 1) if e >= t else 0.0
+        c = self.pull[h] + (P["OUT"] * min(15, e - t + 1) if e >= t else 0.0)
         q = self.occ[h][t] - self.pads[h]
         if q >= 0:
             c += P["PADQ"] * (q + 1)
@@ -971,7 +977,7 @@ class SkyFleetController:
                     self._insert_all(out)
             else:
                 self._insert_all(out + extra, 0.25 if self.rng.random() < 0.5 else 0.0)
-        if not ok or sum(d.score for d in act) < before + 1e-7:
+        if not ok or sum(d.score for d in act) < before + 1e-7 + P["HYS"]:
             for d, p, sc, inf in snap:
                 if d.plan is not p:
                     self._mark(d, -1)
@@ -1039,6 +1045,7 @@ class SkyFleetController:
                 for c in range(3):
                     self.rad[c].append(19.9)
                 h = self.hidx[o["origin_hub_id"]]
+                self.spawnhub.append(h)
                 pw = PW.get(o["priority"], 1.0)
                 val = float(o["base_reward"]) * pw
                 self.seen_val += val
@@ -1112,6 +1119,22 @@ class SkyFleetController:
                     self.lam[c] = max(P["LMIN"], min(P["LMAX"], self.lam[c] * math.exp(P["ETA"] * (P["IDLE"] - u))))
         for h in range(self.H):
             self.occ[h] = [0] * (END + 90)
+        self.pull = [0.0] * self.H
+        if P["HUBV"] > 0.0:
+            dem = [1.0] * self.H
+            for k in range(self.H, len(od)):
+                if self.spawnhub[k] >= 0:
+                    dem[self.spawnhub[k]] += 1.0
+            here = [0.0] * self.H
+            m = 0
+            for d in self.dl:
+                if d.alive:
+                    m += 1
+                    h = d.hub if d.info is None else d.info[2]
+                    if h is not None and h >= 0:
+                        here[h] += 1.0
+            for h in range(self.H):
+                self.pull[h] = P["HUBV"] * (here[h] / max(1, m) - dem[h] / sum(dem)) * self.H
         planned = set()
         for d in self.dl:
             d.info = None
@@ -1252,7 +1275,7 @@ class SkyFleetController:
             if r[4] is None:
                 return self._dock(d, h, label)
             f = r[1] + r[2] * d.w
-            key = (f + 1.0 > d.bat, r[3], r[0] * self.lam[d.c] + self._hubcost(h, min(END, self.t + r[0])) * self.lam[d.c], h)
+            key = (f + 0.02 > d.bat, r[3], r[0] * self.lam[d.c] + self._hubcost(h, min(END, self.t + r[0])) * self.lam[d.c], h)
             if best is None or key < best[0]:
                 best = (key, r[4])
         if best[0][0]:
