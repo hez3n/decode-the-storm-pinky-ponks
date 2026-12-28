@@ -21,12 +21,14 @@ P = {
     "CB": 0.012,        # efficiency points lost per battery unit
     "CW": 0.0003,       # efficiency points gained per unit of useful work
     "MARGIN": 4.0,      # battery left on arrival at a hub
-    "EJECT": 0.4,       # share of search rounds that push orders out for a better one
+    "EJECT": 0.7,       # share of search rounds that push orders out for a better one
     "MSOFT": 1.0,       # the same margin once the trip is under way
     "MWIND": 0.4,       # extra battery per tick flown beyond the wind forecast
+    "MEMO": 3,          # ticks for which a failed search move is not repeated
+    "NEAR": 4,          # drones tried per order inside the local search
     "HYS": 0.0,         # points a re-plan must gain before it replaces the current plan
     "HUBV": 0.0,        # pull towards hubs with more demand than drones (ticks)
-    "ITERS": 14,        # local-search rounds per tick
+    "ITERS": 60,        # local-search rounds per tick
     "MAXLEN": 10,       # longest plan, in stops
     "RECON": 0.35,      # value of a hidden order relative to an average visible one
     "OUT": 0.5,         # cost of ending at a blacked-out hub, share of LAM per tick
@@ -180,6 +182,7 @@ class SkyFleetController:
         for i in range(END + 90):
             f = max(0.0, min(1.0, (i - P["T1"]) / float(max(1, P["T2"] - P["T1"]))))
             self.cum.append(self.cum[-1] + 1.0 + (P["WE"] - 1.0) * f)
+        self.tried = {}
         self.onode = {}
         self.pull = [0.0] * self.H
         self.spawnhub = [-1] * self.H
@@ -569,6 +572,7 @@ class SkyFleetController:
         n = len(items)
         fuel = 0.0
         mg = P["MARGIN"] if pos is None else P["MSOFT"]
+        cache = self.cache[c]
         while i < n and items[i] < 0:
             if t >= END:
                 return None
@@ -580,7 +584,9 @@ class SkyFleetController:
                     r = self._fly(dr.x, dr.y, k, t, c)
                     pos[k] = r
             else:
-                r = self._leg(c, node, k, t)
+                r = cache.get((node * 1024 + k) * 512 + t)
+                if r is None:
+                    r = self._leg(c, node, k, t)
             if r[3]:
                 return None
             pos = None
@@ -612,6 +618,7 @@ class SkyFleetController:
             return (t + r[0], bat - fu, w, val, hub, i, fu, bat - fu - mg - (P["MWIND"] * max(0, t + r[0] - self.t - 20) if mg > 2.0 else 0.0))
         best = None
         cum = self.cum
+        fc = P["CB"] + lam * P["BATV"] / 9.0
         for hub in range(self.H):
             if pos is not None:
                 r = pos.get(hub)
@@ -619,11 +626,16 @@ class SkyFleetController:
                     r = self._fly(dr.x, dr.y, hub, t, c)
                     pos[hub] = r
             else:
-                r = self._leg(c, node, hub, t)
+                r = cache.get((node * 1024 + hub) * 512 + t)
+                if r is None:
+                    r = self._leg(c, node, hub, t)
             f = fuel + r[1] + r[2] * w
             ta = t + r[0]
             sl = bat - f - mg - (P["MWIND"] * max(0, ta - self.t - 20) if mg > 2.0 else 0.0)
-            cost = lam * (cum[ta if ta < END else END] - cum[t if t < END else END]) + f * (P["CB"] + lam * P["BATV"] / 9.0) + self._hubcost(hub, ta) * lam + r[3] * 7.0
+            cost = lam * (cum[ta if ta < END else END] - cum[t if t < END else END]) + f * fc + r[3] * 7.0
+            if best is not None and sl >= 0.0 and cost >= best[0] + 1.0:
+                continue
+            cost += self._hubcost(hub, ta) * lam
             if sl < 0.0:
                 cost += 1000.0 - sl
             if best is None or cost < best[0]:
@@ -821,6 +833,15 @@ class SkyFleetController:
         n = len(plan)
         if n + 2 > P["MAXLEN"] or o["w"] > dr.cap:
             return None
+        if not o.get("rec"):
+            v = self.sp[dr.c] + self.world.wm
+            if o["on"]:
+                q = (math.hypot(self.nx[k] - dr.x, self.ny[k] - dr.y) - 20.0) / v
+            else:
+                h = o["hub"]
+                q = (max(0.0, math.hypot(self.nx[h] - dr.x, self.ny[h] - dr.y) - 25.0) + math.hypot(self.nx[k] - self.nx[h], self.ny[k] - self.ny[h]) - 45.0) / v + 1.0
+            if self.t + q > o["e"] or self.t + q >= END:
+                return None
         self._mark(dr, -1)
         best = None
         bs = dr.score + 1e-6
@@ -863,16 +884,40 @@ class SkyFleetController:
             return None
         return (bs - dr.score, best[0], best[1])
 
-    def _insert_all(self, ks, noise=0.0):
+    def _close_drones(self, k, act, m):
+        """The m drones whose position or plan passes nearest to where order k starts."""
+        o = self.od[k]
+        b = k if o["on"] or o.get("rec") else o["hub"]
+        x, y = self.nx[b], self.ny[b]
+        nx, ny, od = self.nx, self.ny, self.od
+        r = []
+        for d in act:
+            if d.cap < o["w"] or (o["own"] is not None and o["own"] != d.id):
+                continue
+            v = self.sp[d.c]
+            q = math.hypot(d.x - x, d.y - y) / v + (0.0 if not d.plan else 4.0)
+            u = 0.0
+            for e in d.plan:
+                u += 2.0
+                p = -e if e < 0 else e - CH if e >= CH else od[e]["hub"]
+                z = math.hypot(nx[p] - x, ny[p] - y) / v + u
+                if z < q:
+                    q = z
+            r.append((q, d.i, d))
+        r.sort()
+        return [e[2] for e in r[:m]]
+
+    def _insert_all(self, ks, noise=0.0, near=0):
         """Greedy insertion of orders, best gain first. Returns the orders that found no place."""
         act = [d for d in self.dl if d.alive]
         left = list(ks)
+        who = {k: self._close_drones(k, act, near) if near else act for k in left}
         table = {}
         ins = self.ins
         while left:
             best = None
             for k in left:
-                for d in act:
+                for d in who[k]:
                     key = (k, d.i)
                     e = table.get(key)
                     if e is None or e[0] != d.ver:
@@ -953,7 +998,12 @@ class SkyFleetController:
 
     def _attempt(self, act, out, extra, pool, force):
         """Remove orders `out`, reinsert them with `extra`, keep the result only if the fleet total rises."""
+        noisy = force is None and self.rng.random() < 0.4
         so = set(out)
+        key = (tuple(sorted(so)), tuple(sorted(extra)), -1 if force is None else force.i, noisy)
+        if self.tried.get(key, -1) >= self.t:
+            return
+        self.tried[key] = self.t + (P["MEMO"] if not noisy else 0)
         snap = [(d, d.plan, d.score, d.info) for d in act]
         before = sum(d.score for d in act)
         ok = True
@@ -974,9 +1024,9 @@ class SkyFleetController:
                     ok = False
                 else:
                     self._set(force, e[1], e[2])
-                    self._insert_all(out)
+                    self._insert_all(out, 0.0, P["NEAR"])
             else:
-                self._insert_all(out + extra, 0.25 if self.rng.random() < 0.5 else 0.0)
+                self._insert_all(out + extra, 0.25 if noisy else 0.0, P["NEAR"])
         if not ok or sum(d.score for d in act) < before + 1e-7 + P["HYS"]:
             for d, p, sc, inf in snap:
                 if d.plan is not p:
@@ -985,6 +1035,7 @@ class SkyFleetController:
                     d.ver += 1
                     self._mark(d, 1)
         else:
+            self.tried = {}
             now = {abs(x) for d in act for x in d.plan if x < CH}
             pool[:] = sorted((k for k in set(pool) | so if k not in now), key=lambda k: (-self.od[k]["val"], k))
 
@@ -1039,6 +1090,7 @@ class SkyFleetController:
             k = self.onode.get(oid)
             if k is None:
                 k = len(self.nx)
+                self.tried = {}
                 self.onode[oid] = k
                 self.nx.append(float(o["x"]))
                 self.ny.append(float(o["y"]))

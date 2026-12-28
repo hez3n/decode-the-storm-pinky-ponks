@@ -110,7 +110,7 @@ def make(seed, theme, split):
 
 
 if __name__ == "__main__":
-    for split, reps in (("dev", 3), ("validation", 3), ("holdout", 2)):
+    for split, reps in (("dev", 3), ("dev2", 3), ("validation", 3), ("holdout", 2)):
         d = ROOT / "lab" / "maps" / split; d.mkdir(parents=True, exist_ok=True)
         for theme in THEMES:
             for s in range(1, reps + 1):
